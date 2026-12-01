@@ -309,20 +309,24 @@ end
 
 ---@param connection OpencodeV2Connection
 function M.fork_session(connection, session_id, _location, input, _path_map, reverse_path_map)
-  input = type(input) == 'table' and input or {}
-  local boundary
-  if input.messageID == nil then
-    boundary = { type = 'through' }
-  elseif type(input.messageID) == 'string' and input.messageID ~= '' then
-    boundary = { type = 'before', messageID = input.messageID }
-  else
+  local message_id = input and input.messageID
+  if message_id == '' then
     error('V2 fork_session requires a valid messageID')
   end
-  return json_request(connection, 'V2 fork_session', 'POST', '/api/session/' .. session_id .. '/fork', nil, {
-    boundary = boundary,
-  }):and_then(function(value)
-    return require_table('V2 fork_session', unwrap_data('V2 fork_session', value, reverse_path_map))
-  end)
+
+  -- OpenCode 2.0.4 replaced the required boundary object with an optional before ID.
+  local version = connection.version and vim.version.parse(connection.version)
+  local body
+  if version and version < vim.version.parse('2.0.4') then
+    body = { boundary = message_id and { type = 'before', messageID = message_id } or { type = 'through' } }
+  else
+    body = message_id and { before = message_id } or vim.empty_dict()
+  end
+  return json_request(connection, 'V2 fork_session', 'POST', '/api/session/' .. session_id .. '/fork', nil, body):and_then(
+    function(value)
+      return require_table('V2 fork_session', unwrap_data('V2 fork_session', value, reverse_path_map))
+    end
+  )
 end
 
 ---@param connection OpencodeV2Connection

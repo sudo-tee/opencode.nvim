@@ -4,10 +4,10 @@ local Promise = require('opencode.promise')
 local state = require('opencode.state')
 local transport = require('opencode.transport')
 
-local function ready_connection(url)
+local function ready_connection(url, version)
   local connection = require('opencode.opencode_server').from_custom(url or 'http://v2.test')
   connection.protocol = 'v2'
-  connection.server_identity = { version = '2.0.1' }
+  connection.server_identity = { version = version or '2.0.1' }
   connection.credential = { username = 'opencode' }
   return connection:mark_ready()
 end
@@ -992,6 +992,35 @@ describe('V2 protocol operations', function()
     assert.is_false(share_ok)
     assert.matches('does not provide session sharing', tostring(share_error))
   end)
+
+  for _, case in ipairs({
+    {
+      version = '2.0.3',
+      selected = { boundary = { type = 'before', messageID = 'msg-1' } },
+      full = '{"boundary":{"type":"through"}}',
+    },
+    { version = '2.0.4', selected = { before = 'msg-1' }, full = '{}' },
+    { version = '2.3.0', selected = { before = 'msg-1' }, full = '{}' },
+  }) do
+    it('forks at a selected message or copies the whole session on V2 ' .. case.version, function()
+      local calls = {}
+      transport.request = function(_, request)
+        calls[#calls + 1] = request
+        return Promise.new():resolve({ status = 200, body = '{"data":{"id":"forked"}}' })
+      end
+      local connection = ready_connection(nil, case.version)
+
+      assert.equals('forked', operations.fork_session(connection, 'ses-1', nil, { messageID = 'msg-1' }):wait().id)
+      assert.equals('forked', operations.fork_session(connection, 'ses-1'):wait().id)
+      assert.equals(2, #calls)
+      for _, request in ipairs(calls) do
+        assert.equals('POST', request.method)
+        assert.equals('/api/session/ses-1/fork', request.path)
+      end
+      assert.same(case.selected, vim.json.decode(calls[1].body))
+      assert.equals(case.full, calls[2].body)
+    end)
+  end
 
   it('rejects a repeated V2 session-list cursor instead of looping', function()
     transport.request = function()

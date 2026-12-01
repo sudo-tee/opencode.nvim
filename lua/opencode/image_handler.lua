@@ -53,15 +53,36 @@ local function handle_darwin_clipboard(path)
   return run_shell_cmd(cmd)
 end
 
+--- Wayland clipboard image handler (wl-paste)
+--- @param path string
+--- @return boolean
+local function handle_wayland_clipboard(path)
+  if vim.fn.executable('wl-paste') ~= 1 then
+    return false
+  end
+  if run_shell_cmd(string.format('wl-paste -t image/png > "%s"', path)) and is_valid_file(path) then
+    return true
+  end
+  -- WSLg (and some apps) only expose clipboard images as image/bmp, so convert to PNG.
+  local converter = vim.fn.executable('magick') == 1 and 'magick bmp:- png:-'
+    or vim.fn.executable('convert') == 1 and 'convert bmp:- png:-'
+    or nil
+  return converter ~= nil and run_shell_cmd(string.format('wl-paste -t image/bmp | %s > "%s"', converter, path))
+end
+
+--- X11 clipboard image handler (xclip)
+--- @param path string
+--- @return boolean
+local function handle_x11_clipboard(path)
+  return vim.fn.executable('xclip') == 1
+    and run_shell_cmd(string.format('xclip -selection clipboard -t image/png -o > "%s"', path))
+end
+
 --- Linux clipboard image handler supporting Wayland and X11
 --- @param path string
 --- @return boolean
 local function handle_linux_clipboard(path)
-  if vim.fn.executable('wl-paste') == 1 and run_shell_cmd(string.format('wl-paste -t image/png > "%s"', path)) then
-    return true
-  end
-  return vim.fn.executable('xclip') == 1
-    and run_shell_cmd(string.format('xclip -selection clipboard -t image/png -o > "%s"', path))
+  return handle_wayland_clipboard(path) or handle_x11_clipboard(path)
 end
 
 --- Windows clipboard image handler using PowerShell
@@ -99,16 +120,28 @@ local handlers = {
   Windows_NT = handle_windows_clipboard,
 }
 
+--- Explicit providers selectable via `context.clipboard_image_provider`
+--- @type table<string, fun(path: string): boolean>
+local providers = {
+  macos = handle_darwin_clipboard,
+  wayland = handle_wayland_clipboard,
+  x11 = handle_x11_clipboard,
+  windows = handle_windows_clipboard,
+}
+
 --- Try to get image from system clipboard
 --- @param image_path string
 --- @return boolean
 local function try_system_clipboard(image_path)
-  local os_name = vim.uv.os_uname().sysname
-  local handler = handlers[os_name]
+  local provider = require('opencode.config').context.clipboard_image_provider
+  local handler = providers[provider]
 
-  -- WSL detection and override
-  if vim.fn.exists('$WSL_DISTRO_NAME') == 1 then
-    handler = handlers.Windows_NT
+  if provider == 'auto' then
+    handler = handlers[vim.uv.os_uname().sysname]
+    -- WSL detection and override
+    if vim.fn.exists('$WSL_DISTRO_NAME') == 1 then
+      handler = handlers.Windows_NT
+    end
   end
 
   return handler and handler(image_path) and is_valid_file(image_path) or false

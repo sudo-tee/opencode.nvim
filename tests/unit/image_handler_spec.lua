@@ -154,6 +154,23 @@ describe('image_handler', function()
     assert.matches('wl%-paste', mocks.system_calls[1].cmd[3])
   end)
 
+  it('uses wl-paste on WSL when clipboard_image_provider is wayland', function()
+    local config = require('opencode.config')
+    local original = config.context.clipboard_image_provider
+    config.context.clipboard_image_provider = 'wayland'
+    mocks.os_name = 'Linux'
+    mocks.wsl_distro = 'Ubuntu'
+    mocks.executable['wl-paste'] = 1
+    mocks.executable['powershell.exe'] = 1
+    table.insert(mocks.existing_files, '/tmp/test_dir/pasted_image_20240101_120000.png')
+
+    local image_path = image_handler.save_clipboard_image()
+    config.context.clipboard_image_provider = original
+
+    assert.equals('/tmp/test_dir/pasted_image_20240101_120000.png', image_path)
+    assert.matches('wl%-paste', mocks.system_calls[1].cmd[3])
+  end)
+
   it('handles Linux clipboard with xclip', function()
     mocks.os_name = 'Linux'
     mocks.executable['wl-paste'] = 0

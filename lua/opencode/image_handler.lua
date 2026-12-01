@@ -57,8 +57,17 @@ end
 --- @param path string
 --- @return boolean
 local function handle_linux_clipboard(path)
-  if vim.fn.executable('wl-paste') == 1 and run_shell_cmd(string.format('wl-paste -t image/png > "%s"', path)) then
-    return true
+  if vim.fn.executable('wl-paste') == 1 then
+    if run_shell_cmd(string.format('wl-paste -t image/png > "%s"', path)) and is_valid_file(path) then
+      return true
+    end
+    -- WSLg (and some apps) only expose clipboard images as image/bmp, so convert to PNG.
+    local converter = vim.fn.executable('magick') == 1 and 'magick bmp:- png:-'
+      or vim.fn.executable('convert') == 1 and 'convert bmp:- png:-'
+      or nil
+    if converter and run_shell_cmd(string.format('wl-paste -t image/bmp | %s > "%s"', converter, path)) then
+      return true
+    end
   end
   return vim.fn.executable('xclip') == 1
     and run_shell_cmd(string.format('xclip -selection clipboard -t image/png -o > "%s"', path))

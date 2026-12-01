@@ -81,6 +81,12 @@ The plugin avoids sending the same thing twice in a session:
 Press `<leader>ov`, or `<M-v>` in insert mode in the input, to attach the image
 on your clipboard. The model you use has to accept images.
 
+By default the plugin picks a clipboard backend from your OS, and uses
+PowerShell on WSL. PowerShell is slow. If `wl-paste` works for you (for example
+on WSLg), set `context.clipboard_image_provider = 'wayland'`. The other values
+are `'x11'`, `'windows'`, `'macos'` and `'auto'`. `'wayland'` converts BMP
+clipboard images to PNG with ImageMagick.
+
 ## Sensitive files
 
 Check the context bar before sending from a buffer that holds secrets or code

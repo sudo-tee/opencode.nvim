@@ -355,6 +355,9 @@
 ---@field agents { enabled: boolean }
 ---@field buffer { enabled: boolean }
 ---@field git_diff { enabled: boolean }
+---@field clipboard_image_provider OpencodeClipboardImageProvider
+
+---@alias OpencodeClipboardImageProvider 'auto' | 'wayland' | 'x11' | 'windows' | 'macos'
 
 ---@alias OpencodeToggleableContextKey
 ---| 'current_file'

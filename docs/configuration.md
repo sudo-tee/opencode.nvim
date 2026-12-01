@@ -405,6 +405,9 @@ require('opencode').setup({
     git_diff = {
       enabled = false,
     },
+    -- Clipboard backend for image paste: 'auto' (OS/WSL detection), 'wayland' (wl-paste),
+    -- 'x11' (xclip), 'windows' (powershell.exe, slow) or 'macos' (osascript)
+    clipboard_image_provider = 'auto',
   },
   logging = {
     enabled = false,

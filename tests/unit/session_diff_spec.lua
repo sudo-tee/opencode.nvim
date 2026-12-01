@@ -723,6 +723,32 @@ describe('session diff', function()
     assert.matches('b.lua', line)
   end)
 
+  for _, pane in ipairs({ 2, 3 }) do
+    it(('leaves diff mode before closing from preview pane %d'):format(pane - 1), function()
+      local original_tab = vim.api.nvim_get_current_tabpage()
+      diff.open({ file('a.lua', '@@ -1 +1 @@\n-old\n+new') }, { id = 'ses_123' })
+      local review_tab = vim.api.nvim_get_current_tabpage()
+      local wins = vim.api.nvim_tabpage_list_wins(review_tab)
+      local active_win, diff_opts
+      vim.api.nvim_set_current_win(wins[pane])
+      assert.is_true(vim.wo[wins[pane]].diff)
+      vim.api.nvim_create_autocmd('WinClosed', {
+        once = true,
+        callback = function()
+          active_win = vim.api.nvim_get_current_win()
+          diff_opts = { vim.wo[wins[2]].diff, vim.wo[wins[3]].diff }
+        end,
+      })
+
+      vim.api.nvim_feedkeys('q', 'xt', false)
+
+      assert.equals(original_tab, vim.api.nvim_get_current_tabpage())
+      assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
+      assert.equals(wins[1], active_win)
+      assert.same({ false, false }, diff_opts)
+    end)
+  end
+
   it('opens side-by-side, navigates tree files, and returns to patch', function()
     local original_tab = vim.api.nvim_get_current_tabpage()
     local cwd = vim.fn.getcwd()

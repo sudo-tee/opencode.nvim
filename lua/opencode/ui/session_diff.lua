@@ -882,6 +882,11 @@ end
 function M.close(opts)
   if active() then
     vim.api.nvim_set_current_tabpage(view.tab)
+    -- Tear down the tab from the file list, without any active diff windows.
+    if vim.api.nvim_win_is_valid(view.list_win) then
+      vim.api.nvim_set_current_win(view.list_win)
+    end
+    vim.cmd('diffoff!')
     vim.cmd('tabclose')
   end
   view = nil

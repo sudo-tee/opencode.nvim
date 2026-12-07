@@ -49,6 +49,26 @@ describe('V2 native message rendering', function()
     assert.is_truthy(text:find('Review changes\nCheck tests', 1, true))
   end)
 
+  it('renders skill instructions attached to a user prompt', function()
+    local entry = normalize.mapped_message('ses_native', {
+      id = 'msg_native',
+      type = 'user',
+      time = { created = 1 },
+      text = 'Review this',
+      skills = {
+        {
+          id = 'review',
+          name = 'Code review',
+          text = '<skill_content name="review">\nCheck tests.\n</skill_content>',
+        },
+      },
+    })
+    local text = table.concat(formatter.format_part(entry.content[2], entry, true).lines, '\n')
+    assert.is_truthy(text:find('Code review', 1, true))
+    assert.is_truthy(text:find('Check tests.', 1, true))
+    assert.is_nil(text:find('<skill_content', 1, true))
+  end)
+
   it('renders an editor selection reference as a single line', function()
     local payload = vim.base64.encode(vim.json.encode({
       context_type = 'selection',

@@ -1018,6 +1018,18 @@ local function format_user_file(output, part, message)
 end
 
 ---@param output Output
+---@param name string
+---@param text? string
+local function format_loaded_skill(output, name, text)
+  format_utils.format_action(output, icons.get('skill'), 'Loaded skill', name)
+  if text and text ~= '' then
+    local body = text:match('^<skill_content[^\n]*>\r?\n(.-)\r?\n</skill_content>%s*$') or text
+    output:add_empty_line()
+    output:add_lines(vim.split(body, '\n'))
+  end
+end
+
+---@param output Output
 ---@param part table
 ---@param message table
 ---@param context? FormatterContext
@@ -1038,6 +1050,9 @@ local function format_user_part(output, part, message, context)
     return output, true
   elseif part.kind == 'file' then
     return output, format_user_file(output, part, message)
+  elseif part.kind == 'skill' then
+    format_loaded_skill(output, part.name, part.text)
+    return output, true
   end
   return output, false
 end
@@ -1102,9 +1117,7 @@ end
 ---@return Output, boolean
 local function format_skill_part(output, part, message)
   if part.kind == 'text' then
-    format_utils.format_action(output, icons.get('skill'), 'Loaded skill', message.name)
-    output:add_empty_line()
-    output:add_lines(vim.split(part.text, '\n'))
+    format_loaded_skill(output, message.name, part.text)
     return output, true
   end
   return output, false

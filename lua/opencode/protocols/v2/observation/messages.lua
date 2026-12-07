@@ -245,6 +245,17 @@ local function notice_message_id(event)
   return (event.id:gsub('^evt_', 'msg_'))
 end
 
+handlers['session.skill.activated'] = function(observation, event, data)
+  return put_notice(observation, event, {
+    id = notice_message_id(event),
+    type = 'skill',
+    skill = data.id,
+    name = data.name,
+    text = data.text,
+    time = { created = event.created },
+  })
+end
+
 ---@param observation OpencodeV2Observation
 ---@param event OpencodeV2Event
 ---@param data table
@@ -473,6 +484,7 @@ local function finish_tool(observation, event, data)
   end
   content.error = normalize.mapped_error(data.error)
   normalize.apply_tool_metadata(content, content.name, data.metadata)
+  normalize.apply_question_result(content, data.metadata)
   content.time = content.time or { created = event.created }
   content.time.completed = event.created
   return true

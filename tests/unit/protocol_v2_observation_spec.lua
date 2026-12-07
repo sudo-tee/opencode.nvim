@@ -95,24 +95,62 @@ describe('V2 protocol Observation interpretation', function()
     assert.same({}, update)
   end)
 
-  it('refreshes messages after successful native skill activation', function()
+  it('projects a native skill activation with the persisted message identity', function()
     local observed = observation('ses-skill')
-    local operations = observed._connection.operations
-    local original = operations.activate_skill
-    local original_refresh = observed._start_resource
-    local refreshed
-    operations.activate_skill = function(_, session_id, skill_id)
-      assert.equals('ses-skill', session_id)
-      assert.equals('native-id', skill_id)
-      return require('opencode.promise').new():resolve(true)
+    local activation = event('ses-skill', 'session.skill.activated', {
+      id = 'native-id',
+      name = 'Code review',
+      text = 'Review changes',
+    }, 100)
+    activation.id = 'evt_activation'
+    assert.is_true(observation_module.ingest_event(observed, activation))
+    local state = observed:read()
+    assert.same({ 'msg_activation' }, state.entry_order)
+    local entry = state.entries_by_id.msg_activation
+    assert.equals('skill', entry.kind)
+    assert.equals('native-id', entry.skill_id)
+    assert.equals('Review changes', entry.content[1].text)
+  end)
+
+  it('renders question answers when the tool finishes on the event stream', function()
+    local observed = observation('ses-question')
+    local session_id = 'ses-question'
+    local identity = { assistantMessageID = 'msg-live', id = 'call-question' }
+    local input = { questions = { { question = 'Which colors?', header = 'Colors' } } }
+    local result_content = { { type = 'text', text = 'Raw reply' } }
+    local metadata = { answers = { { 'Blue', 'Green' } } }
+    local function tool_event(kind, data)
+      return event(session_id, 'session.tool.' .. kind, vim.tbl_extend('force', identity, data))
     end
-    observed._start_resource = function(_, resource)
-      refreshed = resource
+    for _, value in ipairs({
+      event(session_id, 'session.step.started', { assistantMessageID = 'msg-live', agent = 'build' }),
+      tool_event('input.started', { name = 'question' }),
+      tool_event('called', { input = input }),
+      tool_event('success', { content = result_content, metadata = metadata }),
+    }) do
+      assert.is_true(observation_module.ingest_event(observed, value))
     end
-    assert.is_true(observed:activate_skill('native-id'):wait())
-    assert.equals('messages', refreshed)
-    operations.activate_skill = original
-    observed._start_resource = original_refresh
+    local entry = observed:read().entries_by_id['msg-live']
+    local part = entry.content[1]
+    assert.same({ { question = 'Which colors?', header = 'Colors', values = { 'Blue', 'Green' } } }, part.answers)
+    assert.equals('Raw reply', part.answer_text)
+    local lines = require('opencode.ui.formatter').format_part(part, entry, true).lines
+    assert.is_truthy(table.concat(lines, '\n'):find('Which colors?', 1, true))
+    assert.is_truthy(table.concat(lines, '\n'):find('Blue, Green', 1, true))
+
+    local native = assistant('msg-live')
+    native.content = {
+      {
+        type = 'tool',
+        id = 'call-question',
+        name = 'question',
+        time = { created = 300, ran = 300, completed = 300 },
+        state = { status = 'completed', input = input, content = result_content, metadata = metadata },
+      },
+    }
+    local snapshot = require('opencode.protocols.v2.normalize').mapped_message(session_id, native)
+    assert.same(part.answers, snapshot.content[1].answers)
+    assert.equals(part.answer_text, snapshot.content[1].answer_text)
   end)
 
   it('projects a background completion from the event without pulling a snapshot', function()

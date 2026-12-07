@@ -391,6 +391,12 @@ M.send_user_command = Promise.async(
     if not lease then
       return false
     end
+    -- The server can publish the expanded prompt before the command response arrives.
+    -- Without an ID to match it, show sending feedback in the footer only.
+    local finish_request
+    if lease.connection.protocol == 'v2' then
+      finish_request = optimistic.begin_request(lease.observation)
+    end
     local ok, result = pcall(function()
       return lease.connection.operations
         .send_command(
@@ -403,6 +409,9 @@ M.send_user_command = Promise.async(
         )
         :await()
     end)
+    if finish_request then
+      finish_request()
+    end
     lease.release()
     if not ok then
       error(result, 0)

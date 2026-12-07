@@ -20,7 +20,6 @@ M.EXEMPT = {
   ['session.metadata.updated'] = 'server-side session metadata; nvim picks up title etc. on the next session fetch',
   ['session.shell.started'] = 'shell messages reach the snapshot; the projection would only advance visibility until the next refetch',
   ['session.shell.ended'] = 'shell messages reach the snapshot; the projection would only advance visibility until the next refetch',
-  ['session.skill.activated'] = 'the server persists the activation notice; the plugin has no skill-state UI',
   ['session.compaction.delta'] = 'streaming compaction progress display only; session.compaction.ended (handled) triggers the refetch that carries the result',
   ['session.status'] = 'ephemeral busy/idle/retry broadcast; the durable execution lifecycle events plus session.retry.scheduled already carry these signals',
   ['session.idle'] = 'ephemeral viewer read-state watermark managed server-side; no UI consumption in the plugin',

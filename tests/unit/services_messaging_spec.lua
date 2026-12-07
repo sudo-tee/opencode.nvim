@@ -198,6 +198,7 @@ describe('opencode.services.messaging', function()
     end)
 
     it('executes a user-defined command from a draft through its command handler', function()
+      connection.protocol = 'v2'
       local window = require('opencode.commands.handlers.window')
       local open = stub(window.actions, 'open_input').returns(Promise.new():resolve(true))
       local catalog = stub(config_file, 'get_user_commands').returns(Promise.new():resolve({ review = {} }))
@@ -220,27 +221,44 @@ describe('opencode.services.messaging', function()
       assert.equals('review', sent.input.command)
       assert.equals('changes', sent.input.arguments)
       assert.is_false(released)
+      assert.is_true(optimistic.is_sending(observation))
+      assert.same({}, optimistic.project(observation, {}))
       request:resolve(true)
       running:wait()
+      assert.is_false(optimistic.is_sending(observation))
       assert.is_true(released)
       open:revert()
       catalog:revert()
     end)
 
-    it('releases the draft subscription when a user command request fails', function()
+    it('keeps only the server prompt when the command response is lost', function()
+      local request = Promise.new()
       connection.operations.send_command = function()
-        return Promise.new():reject('command failed')
+        return request
       end
       local running = messaging.send_user_command({ command = 'review', arguments = '' })
       assert.is_true(vim.wait(1000, function()
         return ready ~= nil
       end))
       ready()
+      assert.is_true(vim.wait(1000, function()
+        return optimistic.is_sending(observation)
+      end))
+      local prompt = {
+        id = 'msg-command',
+        kind = 'user',
+        content = { { kind = 'text', text = 'Review the current changes.' } },
+      }
+      observation:read().entries_by_id[prompt.id] = prompt
+      assert.same({ prompt }, optimistic.project(observation, { prompt }))
+      request:reject('command response lost')
       local ok, err = pcall(function()
         running:wait()
       end)
       assert.is_false(ok)
-      assert.matches('command failed', tostring(err))
+      assert.matches('command response lost', tostring(err))
+      assert.is_false(optimistic.is_sending(observation))
+      assert.same({ prompt }, optimistic.project(observation, { prompt }))
       assert.is_true(released)
     end)
 

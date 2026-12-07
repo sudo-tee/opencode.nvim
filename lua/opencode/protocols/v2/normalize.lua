@@ -609,6 +609,46 @@ local function apply_tool_metadata(result, name, metadata)
   applier(result, metadata)
 end
 
+---@param result table
+---@param metadata any
+local function apply_question_result(result, metadata)
+  if result.name ~= 'question' or result.state ~= 'completed' then
+    return
+  end
+
+  local text = {}
+  for _, item in ipairs(result.result) do
+    if item.kind == 'text' then
+      text[#text + 1] = item.text
+    end
+  end
+  result.answer_text = table.concat(text, '\n')
+
+  local questions = result.input and result.input.questions
+  local values = type(metadata) == 'table' and metadata.answers
+  if not vim.islist(questions) or not vim.islist(values) or #questions ~= #values then
+    return
+  end
+  local answers = {}
+  for index, question in ipairs(questions) do
+    local selected = values[index]
+    if type(question) ~= 'table' or not vim.islist(selected) then
+      return
+    end
+    for _, value in ipairs(selected) do
+      if type(value) ~= 'string' then
+        return
+      end
+    end
+    answers[index] = {
+      question = type(question.question) == 'string' and question.question or nil,
+      header = type(question.header) == 'string' and question.header or nil,
+      values = vim.deepcopy(selected),
+    }
+  end
+  result.answers = answers
+end
+
 local function mapped_tool(part)
   tool_part_shape:parse(part, 'V2 observation: invalid assistant tool content')
   local status = part.state.status
@@ -645,15 +685,7 @@ local function mapped_tool(part)
     result.error = mapped_error(part.state.error)
   end
   apply_tool_metadata(result, part.name, part.state.metadata)
-  if part.name == 'question' and status == 'completed' then
-    local text = {}
-    for _, item in ipairs(result.result) do
-      if item.kind == 'text' then
-        text[#text + 1] = item.text
-      end
-    end
-    result.answer_text = table.concat(text, '\n')
-  end
+  apply_question_result(result, part.state.metadata)
   if part.name == 'grep' and result.search == nil and result.result then
     for _, item in ipairs(result.result) do
       if item.kind == 'text' then
@@ -1022,6 +1054,7 @@ return {
   mapped_tool_result = mapped_tool_result,
   apply_tool_input = apply_tool_input,
   apply_tool_metadata = apply_tool_metadata,
+  apply_question_result = apply_question_result,
   mapped_message = mapped_message,
   mapped_session = mapped_session,
   mapped_inbox = mapped_inbox,

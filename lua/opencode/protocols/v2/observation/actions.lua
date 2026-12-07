@@ -225,12 +225,7 @@ function M.attach(observation, connection)
   ---@param skill_id string
   ---@return Promise<boolean>
   function observation:activate_skill(skill_id)
-    return self:_start_state_action(connection.operations.activate_skill, function()
-      -- Native skill lifecycle events are not projected yet; reload the appended message.
-      self:_event_changed('messages')
-      self:_start_resource('messages')
-      return true
-    end, self._session_id, skill_id)
+    return self:_start_action(connection.operations.activate_skill, self._session_id, skill_id)
   end
 
   ---@param message_id string

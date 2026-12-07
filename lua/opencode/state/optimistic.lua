@@ -14,10 +14,26 @@ local next_id = 0
 ---@type table<OpencodeObservation, OpencodeOptimisticPrompt[]|nil>
 local prompts = setmetatable({}, { __mode = 'k' })
 
+---@type table<OpencodeObservation, integer|nil>
+local requests = setmetatable({}, { __mode = 'k' })
+
 local function changed()
   store.update('optimistic_revision', function(value)
     return value + 1
   end)
+end
+
+---Show sending feedback without adding a transcript entry. Call the returned function once when the request settles.
+---@param observation OpencodeObservation
+---@return fun()
+function M.begin_request(observation)
+  requests[observation] = (requests[observation] or 0) + 1
+  changed()
+  return function()
+    local remaining = requests[observation] - 1
+    requests[observation] = remaining > 0 and remaining or nil
+    changed()
+  end
 end
 
 ---Local display state only; never inserts entries into authoritative history.
@@ -88,6 +104,9 @@ end
 ---@param observation OpencodeObservation
 ---@return boolean
 function M.is_sending(observation)
+  if requests[observation] then
+    return true
+  end
   for _, prompt in ipairs(visible(observation)) do
     if prompt.status == 'sending' then
       return true

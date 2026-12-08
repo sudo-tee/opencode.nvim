@@ -52,6 +52,28 @@ describe('V2 event contract coverage', function()
     assert.same({}, stale_adjudications, 'exempt/gap entries whose event no longer exists upstream')
   end)
 
+  it('exempts durable tool state only when present without weakening other coverage checks', function()
+    local omitted = 'session.viewed'
+    local upstream = {}
+    for _, entries in ipairs({ contract.EXEMPT, contract.KNOWN_GAPS }) do
+      for event_type in pairs(entries) do
+        if event_type ~= omitted and event_type ~= 'session.tool.durable' then
+          upstream[#upstream + 1] = event_type
+        end
+      end
+    end
+    upstream[#upstream + 1] = 'session.test.unclassified'
+
+    local _, unadjudicated, stale = contract.check({}, upstream)
+    assert.same({ 'session.test.unclassified' }, unadjudicated)
+    assert.same({ omitted }, stale)
+
+    upstream[#upstream + 1] = 'session.tool.durable'
+    _, unadjudicated, stale = contract.check({}, upstream)
+    assert.same({ 'session.test.unclassified' }, unadjudicated)
+    assert.same({ omitted }, stale)
+  end)
+
   it('documents a reason for every exempt event and a consequence for every known gap', function()
     for event_type, reason in pairs(contract.EXEMPT) do
       assert.is_string(reason, 'exempt entry ' .. event_type .. ' has no reason')

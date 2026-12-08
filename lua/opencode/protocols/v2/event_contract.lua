@@ -20,6 +20,7 @@ M.EXEMPT = {
   ['session.metadata.updated'] = 'server-side session metadata; nvim picks up title etc. on the next session fetch',
   ['session.shell.started'] = 'shell messages reach the snapshot; the projection would only advance visibility until the next refetch',
   ['session.shell.ended'] = 'shell messages reach the snapshot; the projection would only advance visibility until the next refetch',
+  ['session.tool.durable'] = 'the server saves running-tool data for restart recovery; the plugin reconnects by refetching watched resources, and nothing in the UI consumes this data',
   ['session.compaction.delta'] = 'streaming compaction progress display only; session.compaction.ended (handled) triggers the refetch that carries the result',
   ['session.status'] = 'ephemeral busy/idle/retry broadcast; the durable execution lifecycle events plus session.retry.scheduled already carry these signals',
   ['session.idle'] = 'ephemeral viewer read-state watermark managed server-side; no UI consumption in the plugin',
@@ -35,6 +36,10 @@ M.KNOWN_GAPS = {
   ['session.compaction.failed'] = 'compaction failure is invisible to the user',
   ['session.error'] = 'ephemeral session-level error broadcast; step failures surface through the handled execution events, but error shapes outside a step would be invisible',
 }
+
+-- Keep the contract strict for other entries while checking versions on either
+-- side of the 2.4.5 introduction of this server-only event.
+local versioned_exemptions = { ['session.tool.durable'] = true }
 
 ---@param source_path string path to the opencode schema source: a compiled binary/JS
 ---file, or a directory holding the *.ts schema (event definitions live across
@@ -130,7 +135,7 @@ function M.check(handled, upstream_events)
   local stale_adjudications = {}
   for _, table_ in ipairs({ M.EXEMPT, M.KNOWN_GAPS }) do
     for event_type in pairs(table_) do
-      if not upstream[event_type] then
+      if not upstream[event_type] and not versioned_exemptions[event_type] then
         table.insert(stale_adjudications, event_type)
       end
     end

@@ -194,6 +194,8 @@ local function capture_file(path, prompt)
     mime_type = 'image/gif'
   elseif ext == 'webp' then
     mime_type = 'image/webp'
+  elseif ext == 'mp4' then
+    mime_type = 'video/mp4'
   end
 
   local file = {

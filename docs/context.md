@@ -53,7 +53,8 @@ Mentioning the file with `@` sends it anyway.
 ## Mention files and agents
 
 In insert mode in the input, `@` opens completion for files and agents, and `~`
-opens your file picker.
+opens your file picker. With OpenCode V1, an MP4 file mentioned in the
+prompt is attached as `video/mp4`.
 
 ![Mention completion menu showing file and agent suggestions after typing @](https://github.com/user-attachments/assets/5a98226e-c784-4ebf-a563-90dde5cc4e2a)
 

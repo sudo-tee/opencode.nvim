@@ -365,6 +365,15 @@ describe('format_message', function()
     assert.same({ start_byte = 16, end_byte = 23 }, input.agents[1].mention)
   end)
 
+  it('captures the video MIME type for mentioned MP4 files', function()
+    local submission = context.snapshot()
+    submission.mentioned_files = { '/tmp/demo.MP4' }
+
+    local input = context.format_message('inspect the clip', nil, { submission_context = submission }):wait()
+
+    assert.equals('video/mp4', input.files[1].media_type)
+  end)
+
   it('encodes mentioned file paths as absolute file URIs', function()
     local ChatContext = require('opencode.context.chat_context')
     local path = '/tmp/a file#1%.lua'

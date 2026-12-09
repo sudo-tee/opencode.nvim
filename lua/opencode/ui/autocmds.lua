@@ -177,6 +177,7 @@ function M.setup_autocmds(windows)
       if
         vim.api.nvim_win_get_tabpage(win) ~= vim.api.nvim_win_get_tabpage(windows.output_win)
         or vim.api.nvim_win_get_config(win).relative ~= ''
+        or require('opencode.ui.win_fix_buf').is_fixed(win)
         or not require('opencode.util').is_buf_a_file(buf)
       then
         return

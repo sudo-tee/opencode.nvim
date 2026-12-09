@@ -183,5 +183,37 @@ describe('panel autocmd subscriptions', function()
     vim.api.nvim_win_set_buf(code_win, next_buf)
     assert.equal(next_buf, state.current_code_buf)
     assert.equal(code_win, state.last_code_win_before_opencode)
+
+    local pinned_buf = vim.api.nvim_create_buf(false, true)
+    created_bufs[#created_bufs + 1] = pinned_buf
+    vim.cmd('vsplit')
+    local pinned_win = vim.api.nvim_get_current_win()
+    created_wins[#created_wins + 1] = pinned_win
+    vim.api.nvim_win_set_buf(pinned_win, pinned_buf)
+    require('opencode.ui.win_fix_buf').fix_to_buf(pinned_win, pinned_buf, {
+      get_target_win = function()
+        return state.last_code_win_before_opencode
+      end,
+    })
+
+    vim.api.nvim_set_current_win(code_win)
+    assert.equal(code_win, state.last_code_win_before_opencode)
+
+    vim.api.nvim_set_current_win(pinned_win)
+    local redirected_buf = file('redirected-code.lua')
+    vim.api.nvim_win_set_buf(pinned_win, redirected_buf)
+    -- Before the scheduled redirect runs, code_context must still point to code_win.
+    assert.equal(code_win, state.last_code_win_before_opencode)
+    assert.equal(next_buf, state.current_code_buf)
+
+    vim.wait(100, function()
+      return vim.api.nvim_win_get_buf(pinned_win) == pinned_buf
+    end)
+
+    assert.equal(pinned_buf, vim.api.nvim_win_get_buf(pinned_win))
+    assert.equal(redirected_buf, vim.api.nvim_win_get_buf(code_win))
+    assert.equal(code_win, state.last_code_win_before_opencode)
+    assert.equal(redirected_buf, state.current_code_buf)
+    require('opencode.ui.win_fix_buf').unfix(pinned_win)
   end)
 end)

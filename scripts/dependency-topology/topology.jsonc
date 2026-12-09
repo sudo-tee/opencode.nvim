@@ -195,6 +195,7 @@
         "opencode.ui.loading_animation",   // animation frame data
         "opencode.ui.timer",               // timer wrapper
         "opencode.ui.buf_fix_win",         // buffer utility
+        "opencode.ui.win_fix_buf",         // window-to-buffer pinning without winfixbuf
         "opencode.ui.prompt_guard_indicator", // display-only component
         "opencode.ui.base_picker"          // picker framework (no business logic)
       ]

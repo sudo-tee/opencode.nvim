@@ -17,8 +17,15 @@ local function close_duplicates(buf, get_win)
   local wins = vim.fn.win_findbuf(buf)
   if #wins > 1 then
     vim.schedule(function()
+      local win_fix_buf = require('opencode.ui.win_fix_buf')
       for _, win in ipairs(wins) do
-        if win ~= intended and vim.api.nvim_win_is_valid(win) then
+        -- A pinned pane may be showing the duplicate until its redirect runs.
+        if
+          win ~= intended
+          and vim.api.nvim_win_is_valid(win)
+          and vim.api.nvim_win_get_buf(win) == buf
+          and not win_fix_buf.is_fixed(win)
+        then
           pcall(vim.api.nvim_win_close, win, true)
         end
       end

@@ -124,32 +124,41 @@ end
 
 ---@param windows OpencodeWindowState
 local function close_or_restore_output_window(windows)
-  if not windows.output_win or not vim.api.nvim_win_is_valid(windows.output_win) then
+  local win = windows.output_win
+  local saved_options = state.saved_window_options
+  state.ui.set_saved_window_options(nil)
+  if not win or not vim.api.nvim_win_is_valid(win) then
     return
   end
 
-  output_window.restore_winfix_options(windows.output_win)
+  output_window.restore_winfix_options(win)
 
   if windows.position == 'current' then
     if state.current_code_buf and vim.api.nvim_buf_is_valid(state.current_code_buf) then
-      pcall(vim.api.nvim_win_set_buf, windows.output_win, state.current_code_buf)
+      pcall(vim.api.nvim_win_set_buf, win, state.current_code_buf)
     end
-    if state.saved_window_options then
-      for opt, value in pairs(state.saved_window_options) do
-        pcall(vim.api.nvim_set_option_value, opt, value, { win = windows.output_win, scope = 'local' })
-      end
-      state.ui.set_saved_window_options(nil)
+  else
+    local tab = vim.api.nvim_win_get_tabpage(win)
+    local layout = vim.fn.winlayout(vim.api.nvim_tabpage_get_number(tab))
+    if layout[1] ~= 'leaf' or layout[2] ~= win then
+      pcall(vim.api.nvim_win_close, win, true)
+      return
     end
-    return
+    -- Neovim needs a tiled window in this tab. Leave it as an ordinary editor.
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_win_set_buf(win, buf)
+    state.ui.set_code_context(win, buf)
   end
 
-  pcall(vim.api.nvim_win_close, windows.output_win, true)
+  for opt, value in pairs(saved_options or {}) do
+    pcall(vim.api.nvim_set_option_value, opt, value, { win = win, scope = 'local' })
+  end
 end
 
 ---@param windows OpencodeWindowState?
 ---@param force_preserve? boolean Preserve buffers even when persist_state is disabled
 function M.hide_visible_windows(windows, force_preserve)
-  if not windows then
+  if not windows or not windows.output_win then
     return
   end
   if not config.ui.persist_state and not force_preserve then
@@ -158,11 +167,12 @@ function M.hide_visible_windows(windows, force_preserve)
 
   local snapshot = capture_hidden_snapshot(windows)
 
-  -- Only save width ratio for split modes (not dialog/current mode)
-  if windows.position ~= 'current' then
-    local total_cols = vim.o.columns
+  if (windows.position == 'left' or windows.position == 'right') and vim.api.nvim_win_is_valid(windows.output_win) then
     local current_width = vim.api.nvim_win_get_width(windows.output_win)
-    state.ui.set_last_window_width_ratio(current_width / total_cols)
+    -- Closing the last code split can widen the panel without resizing it deliberately.
+    if current_width < vim.o.columns then
+      state.ui.set_last_window_width_ratio(current_width / vim.o.columns)
+    end
   end
 
   state.ui.clear_hidden_window_state()
@@ -420,10 +430,10 @@ function M.create_split_windows(windows)
   local main_win
   if windows.position == 'current' then
     main_win = vim.api.nvim_get_current_win()
-    window_options.save_window_options(main_win)
   else
     main_win = open_split(windows.position, 'vertical')
   end
+  window_options.save_window_options(main_win)
   vim.api.nvim_set_current_win(main_win)
 
   local input_win = open_split(config.ui.input_position, 'horizontal')

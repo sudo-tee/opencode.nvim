@@ -206,32 +206,49 @@ function M.append_mention(mention)
   end
 end
 
-function M.setup(windows)
+---@param input_win integer
+function M.apply_win_options(input_win)
   if config.ui.input.text.wrap then
-    window_options.set_window_option('wrap', true, windows.input_win)
-    window_options.set_window_option('linebreak', true, windows.input_win)
+    window_options.set_window_option('wrap', true, input_win)
+    window_options.set_window_option('linebreak', true, input_win)
   end
 
-  window_options.set_buffer_option('filetype', 'opencode', windows.input_buf)
-  window_options.set_window_option('winhighlight', config.ui.window_highlight, windows.input_win)
-  window_options.set_window_option('statuscolumn', '', windows.input_win)
-  window_options.set_window_option('colorcolumn', '', windows.input_win)
+  window_options.set_window_option('winhighlight', config.ui.window_highlight, input_win)
+  window_options.set_window_option('statuscolumn', '', input_win)
+  window_options.set_window_option('colorcolumn', '', input_win)
 
   -- Apply user-configurable window options
   local win_opts = config.ui.input.win_options or {}
   for opt, value in pairs(win_opts) do
-    pcall(window_options.set_window_option, opt, value, windows.input_win)
+    pcall(window_options.set_window_option, opt, value, input_win)
   end
 
+  window_options.set_window_option('winfixwidth', true, input_win)
+end
+
+function M.setup(windows)
+  window_options.set_buffer_option('filetype', 'opencode', windows.input_buf)
   window_options.set_buffer_option('buftype', 'nofile', windows.input_buf)
   window_options.set_buffer_option('bufhidden', 'hide', windows.input_buf)
   window_options.set_buffer_option('buflisted', false, windows.input_buf)
   window_options.set_buffer_option('swapfile', false, windows.input_buf)
 
+  M.apply_win_options(windows.input_win)
+
   if windows.position ~= 'current' then
-    window_options.set_window_option('winfixbuf', true, windows.input_win)
+    require('opencode.ui.win_fix_buf').fix_to_buf(windows.input_win, windows.input_buf, {
+      get_target_win = function()
+        return state.last_code_win_before_opencode
+      end,
+      can_target_win = function(win)
+        return win ~= windows.tab_strip_win and win ~= windows.footer_win
+      end,
+      split_side = windows.position == 'left' and 'right' or 'left',
+      on_restore = function(win)
+        M.apply_win_options(win)
+      end,
+    })
   end
-  window_options.set_window_option('winfixwidth', true, windows.input_win)
 
   M.update_dimensions(windows)
   M.refresh_placeholder(windows)

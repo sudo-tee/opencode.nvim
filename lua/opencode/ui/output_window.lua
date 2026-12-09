@@ -388,26 +388,17 @@ function M.sync_cursor_with_viewport(win)
   M.on_user_navigation(win)
 end
 
----@param windows OpencodeWindowState
-function M.setup(windows)
-  assert(M.mounted(windows), 'output window setup requires a mounted window')
-  local output_win = windows.output_win
-  local output_buf = windows.output_buf
-
-  window_options.set_window_option('winhighlight', config.ui.window_highlight, output_win, { save_original = true })
-  window_options.set_window_option('wrap', true, output_win, { save_original = true })
-  window_options.set_window_option('linebreak', true, output_win, { save_original = true })
-  pcall(window_options.set_window_option, 'smoothscroll', true, output_win, { save_original = true })
-  window_options.set_window_option('cursorline', false, output_win, { save_original = true })
-  window_options.set_window_option('number', false, output_win, { save_original = true })
-  window_options.set_window_option('relativenumber', false, output_win, { save_original = true })
-  window_options.set_buffer_option('modifiable', false, output_buf)
-  window_options.set_buffer_option('buftype', 'nofile', output_buf)
-  window_options.set_buffer_option('bufhidden', 'hide', output_buf)
-  window_options.set_buffer_option('buflisted', false, output_buf)
-  window_options.set_buffer_option('swapfile', false, output_buf)
-  window_options.set_buffer_option('undofile', false, output_buf)
-  window_options.set_buffer_option('undolevels', -1, output_buf)
+---@param output_win integer
+---@param save_original? boolean
+function M.apply_win_options(output_win, save_original)
+  local opts = save_original and { save_original = true } or nil
+  window_options.set_window_option('winhighlight', config.ui.window_highlight, output_win, opts)
+  window_options.set_window_option('wrap', true, output_win, opts)
+  window_options.set_window_option('linebreak', true, output_win, opts)
+  pcall(window_options.set_window_option, 'smoothscroll', true, output_win, opts)
+  window_options.set_window_option('cursorline', false, output_win, opts)
+  window_options.set_window_option('number', false, output_win, opts)
+  window_options.set_window_option('relativenumber', false, output_win, opts)
   window_options.set_window_option('foldmethod', 'manual', output_win)
   window_options.set_window_option('foldenable', true, output_win)
   window_options.set_window_option('foldlevel', 0, output_win)
@@ -416,22 +407,59 @@ function M.setup(windows)
     'fillchars',
     vim.api.nvim_get_option_value('fillchars', { win = output_win }),
     output_win,
-    { save_original = true }
+    opts
   )
   vim.api.nvim_win_call(output_win, function()
     vim.opt_local.fillchars:append(OUTPUT_FOLD_FILLCHARS)
   end)
   window_options.set_window_option('foldtext', 'v:lua.opencode_fold_text()', output_win)
+  window_options.set_window_option('winfixheight', true, output_win, opts)
+  window_options.set_window_option('winfixwidth', true, output_win, opts)
+  window_options.set_window_option('signcolumn', 'yes', output_win, opts)
+  window_options.set_window_option('list', false, output_win, opts)
+  window_options.set_window_option('statuscolumn', '', output_win, opts)
+  window_options.set_window_option('colorcolumn', '', output_win, opts)
+end
+
+---@param windows OpencodeWindowState
+function M.setup(windows)
+  assert(M.mounted(windows), 'output window setup requires a mounted window')
+  local output_win = windows.output_win
+  local output_buf = windows.output_buf
+
+  window_options.set_buffer_option('modifiable', false, output_buf)
+  window_options.set_buffer_option('buftype', 'nofile', output_buf)
+  window_options.set_buffer_option('bufhidden', 'hide', output_buf)
+  window_options.set_buffer_option('buflisted', false, output_buf)
+  window_options.set_buffer_option('swapfile', false, output_buf)
+  window_options.set_buffer_option('undofile', false, output_buf)
+  window_options.set_buffer_option('undolevels', -1, output_buf)
+
+  M.apply_win_options(output_win, true)
 
   if windows.position ~= 'current' then
-    window_options.set_window_option('winfixbuf', true, output_win, { save_original = true })
+    local open_folds = nil
+    require('opencode.ui.win_fix_buf').fix_to_buf(output_win, output_buf, {
+      get_target_win = function()
+        return state.last_code_win_before_opencode
+      end,
+      can_target_win = function(win)
+        return win ~= windows.tab_strip_win and win ~= windows.footer_win
+      end,
+      split_side = windows.position == 'left' and 'right' or 'left',
+      on_leave = function(win, buf)
+        open_folds = M.get_open_fold_starts(win, buf)
+      end,
+      on_restore = function(win)
+        M.apply_win_options(win)
+        local ranges = state.ui.get_output_folds().ranges
+        if #ranges > 0 then
+          M.set_folds(ranges, true, open_folds)
+        end
+        open_folds = nil
+      end,
+    })
   end
-  window_options.set_window_option('winfixheight', true, output_win, { save_original = true })
-  window_options.set_window_option('winfixwidth', true, output_win, { save_original = true })
-  window_options.set_window_option('signcolumn', 'yes', output_win, { save_original = true })
-  window_options.set_window_option('list', false, output_win, { save_original = true })
-  window_options.set_window_option('statuscolumn', '', output_win, { save_original = true })
-  window_options.set_window_option('colorcolumn', '', output_win, { save_original = true })
 
   M.update_dimensions(windows)
   M.reset_scroll_tracking(output_win)
@@ -887,6 +915,7 @@ end
 ---survives (e.g. after buffer deletion or when Neovim reuses the window).
 ---@param win integer
 function M.restore_winfix_options(win)
+  require('opencode.ui.win_fix_buf').unfix(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
   end

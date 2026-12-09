@@ -8,6 +8,7 @@ local assert = require('luassert')
 
 describe('native V2 service discovery', function()
   local saved, commands, timeouts, replies, status, request_headers, help_on_stderr
+  local notifications
   before_each(function()
     saved = {
       system = Promise.system,
@@ -16,11 +17,16 @@ describe('native V2 service discovery', function()
       server = state.opencode_server,
       config = config.values.server,
       spawn = server_job.spawn_local_server,
+      notify = vim.notify,
     }
     state.jobs.clear_server()
     config.values.server = { timeout = 1, auto_kill = true, password = 'wrong-explicit-password' }
     commands = {}
     timeouts = {}
+    notifications = {}
+    vim.notify = function(message, level)
+      notifications[#notifications + 1] = { message, level }
+    end
     help_on_stderr = false
     replies = {
       ['--help'] = 'SUBCOMMANDS\n  service   Manage the background server',
@@ -65,6 +71,7 @@ describe('native V2 service discovery', function()
     server_job.spawn_local_server = saved.spawn
     config.values.server = saved.config
     state.jobs.set_server(saved.server)
+    vim.notify = saved.notify
   end)
 
   it('uses native endpoint and credential without acquiring process release', function()
@@ -77,6 +84,7 @@ describe('native V2 service discovery', function()
     assert.same(require('opencode.auth').get_auth_headers(server.credential), request_headers)
     assert.is_true(server:close():wait())
     assert.same({ '--help', 'service status', 'service get password' }, commands)
+    assert.same({}, notifications)
   end)
 
   it('checkhealth clears and closes the Connection it acquired without killing the native service', function()
@@ -159,6 +167,10 @@ describe('native V2 service discovery', function()
 
   it('delegates startup only when the native CLI reports stopped', function()
     replies['service status'] = 'stopped'
+    replies['service start'] = function()
+      assert.same({ { 'Starting the OpenCode background service…', vim.log.levels.INFO } }, notifications)
+      return 'http://127.0.0.1:49374'
+    end
     assert.equals('v2', server_job.ensure_server():wait().protocol)
     assert.same({ '--help', 'service status', 'service start', 'service get password' }, commands)
   end)
@@ -252,6 +264,7 @@ describe('native V2 service discovery', function()
     assert.equals(server, state.opencode_server)
     assert.equals(3, probes)
     assert.same({ '--help', 'service status', 'service start', 'service get password' }, commands)
+    assert.equals(1, #notifications)
   end)
 
   it('rejects a malformed status before fetching a password or publishing', function()

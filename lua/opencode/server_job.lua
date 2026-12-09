@@ -234,6 +234,7 @@ local try_native_service = Promise.async(function()
   local url = command('service', 'status')
   local starting_service = url == 'stopped'
   if starting_service then
+    vim.notify('Starting the OpenCode background service…', vim.log.levels.INFO, { title = 'opencode.nvim' })
     url = command('service', 'start')
     if not is_http_endpoint(url) then
       url = wait_for_service_endpoint(command, timeout)

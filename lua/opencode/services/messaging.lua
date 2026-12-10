@@ -40,74 +40,25 @@ end
 ---@field selected_model {mode?: string, model?: string, variant?: string}
 ---@field model_update OpencodeSessionTabModelUpdate
 
----@class SubmissionSnapshot
----@field mode string|nil
----@field model string|nil
----@field variant string|nil
----@field context_config OpencodeContextConfig|nil
----@field context OpencodeContext
----@field last_sent_context OpencodeContext|nil
----@field session_id string|nil
-
 ---@param observation OpencodeObservation
----@param prompt string
 ---@param opts SendMessageOpts
----@param snapshot? SubmissionSnapshot
+---@param selected OpencodeMessageSelection
+---@param submission_context OpencodeContext
+---@param params table
 ---@return PreparedMessage
-local function prepare_message(observation, prompt, opts, snapshot)
-  -- Replace wholesale: per-field fallbacks would adopt values another tab changed during the wait.
-  local selected_model = snapshot
-      and {
-        mode = snapshot.mode or config.default_mode,
-        model = snapshot.model,
-        variant = snapshot.variant,
-      }
-    or {
-      mode = state.current_mode or config.default_mode,
-      model = state.current_model,
-      variant = state.current_variant,
-    }
-  observation:validate_message_options(opts, config.default_system_prompt)
-
-  local base_config = snapshot and snapshot.context_config or (not snapshot and state.current_context_config or nil)
-  opts.context = vim.tbl_deep_extend('force', {}, base_config or {}, opts.context or {})
-  if not snapshot then
-    state.context.set_current_context_config(opts.context)
-    context.load()
-  end
-
-  local submission_context = vim.deepcopy(snapshot and snapshot.context or context.get_context())
-  local session_id = snapshot and snapshot.session_id
-    or (not snapshot and state.active_session and state.active_session.id or nil)
-  submission_context.review_comments = vim.tbl_filter(function(comment)
-    return comment.session_id == session_id
-  end, submission_context.review_comments or {})
-  submission_context.automatic_context = {}
-  local previous_source = snapshot and snapshot.last_sent_context or (not snapshot and state.last_sent_context or nil)
-  local previous_context = previous_source and vim.deepcopy(previous_source)
-  ---@type OpencodeMessageSelection
-  local selected = {
-    mode = snapshot and snapshot.mode or (not snapshot and state.current_mode or nil),
-    model = snapshot and snapshot.model or (not snapshot and state.current_model or nil),
-    variant = snapshot and snapshot.variant or (not snapshot and state.current_variant or nil),
-    default_mode = config.default_mode,
-  }
+local function prepare_message(observation, opts, selected, submission_context, params, target)
+  local selected_model =
+    { mode = selected.mode or selected.default_mode, model = selected.model, variant = selected.variant }
   if observation.needs_message_defaults then
     if opts.model == nil and selected.model == nil then
-      local remote_config = config_file.get_opencode_config():await()
+      local remote_config = config_file.get_opencode_config(target):await()
       selected.default_model = remote_config and remote_config.model ~= '' and remote_config.model or nil
     end
     if opts.agent or selected.mode or selected.default_mode then
-      selected.available_agents = config_file.get_opencode_agents():await()
+      selected.available_agents = config_file.get_opencode_agents(target):await()
     end
   end
   local overrides, model_update = observation:prepare_message(opts, selected)
-  local params = context
-    .format_message(prompt, opts.context, {
-      previous_context = previous_context,
-      submission_context = submission_context,
-    })
-    :await()
   params = vim.tbl_extend('force', params, overrides)
   params.system = opts.system or config.default_system_prompt or nil
 
@@ -143,19 +94,40 @@ local function complete_submission(response, prompt, tab_id, prepared)
   return response.completion:await()
 end
 
+local function owns_session(tab_id, session_id)
+  local session
+  if tab_id then
+    local owner = session_tabs.get(tab_id)
+    session = owner and owner.active_session
+  else
+    session = state.active_session
+  end
+  return session and session.id == session_id
+end
+
 ---@param prompt string
 ---@param tab_id? string
 ---@param session_id string
 ---@param prepared PreparedMessage
 local function submit_message(observation, prompt, tab_id, session_id, prepared, pending)
-  consume_sent_attachments(tab_id, prepared.submission_context)
+  local owned = owns_session(tab_id, session_id)
+  if tab_id and not owned then
+    optimistic.finish(observation, pending, 'failed')
+    return false
+  end
+  if owned then
+    consume_sent_attachments(tab_id, prepared.submission_context)
+  end
   session_runtime.update_sent_message_count(tab_id, session_id, 1):await()
-
   local admitted, response = pcall(await_admission, observation, prepared, pending)
   local ok, result = admitted, response
   if admitted then
     ---@cast response OpencodeSubmission
-    ok, result = pcall(complete_submission, response, prompt, tab_id, prepared)
+    if owns_session(tab_id, session_id) then
+      ok, result = pcall(complete_submission, response, prompt, tab_id, prepared)
+    else
+      ok, result = pcall(response.completion.await, response.completion)
+    end
   end
 
   session_runtime.update_sent_message_count(tab_id, session_id, -1):await()
@@ -187,39 +159,107 @@ local function restore_prompt(tab_id, prompt)
   end
 end
 
---- Sends a message to the active session.
---- @param prompt string The message prompt to send.
---- @param opts? SendMessageOpts
-M.send_message = Promise.async(function(prompt, opts)
-  local tab_id = state.active_session_tab
+local function resolve_skill(lease, skill, target)
+  local connection = lease.connection
+  local location = lease.observation:read().session.location or target.location
+  if type(skill) ~= 'string' then
+    if connection == target.connection and vim.deep_equal(location, target.location) then
+      return skill
+    end
+    skill = skill.name
+  end
+  local skills =
+    connection.operations.list_skills(connection, location, util.apply_path_map, util.apply_reverse_path_map):await()
+  for _, entry in ipairs(skills) do
+    if entry.name == skill then
+      return entry
+    end
+  end
+  error('Unknown skill: ' .. skill)
+end
+
+---@return OpencodeSubmissionTarget
+local function selected_target()
+  local session = state.active_session
   local observation = state.session.active_observation()
-  local snapshot
-  local release_session
-  if not observation then
-    if not tab_id then
-      return false
+  local fact = observation and observation:read().session
+  return {
+    tab_id = state.active_session_tab,
+    session = session,
+    connection = state.opencode_server,
+    location = fact and fact.location or session and session.location or {
+      directory = state.current_cwd or vim.fn.getcwd(),
+    },
+  }
+end
+
+---@param opts? SendMessageOpts
+local function capture_submission(opts)
+  local send_opts = vim.deepcopy(opts or {})
+  send_opts.context = vim.tbl_deep_extend('force', {}, state.current_context_config or {}, send_opts.context or {})
+  local submission_context = context.ChatContext.submission_snapshot(send_opts.context)
+  local session = state.active_session
+  submission_context.review_comments = vim.tbl_filter(function(comment)
+    return session and comment.session_id == session.id
+  end, submission_context.review_comments or {})
+  submission_context.automatic_context = {}
+  return {
+    opts = send_opts,
+    context = submission_context,
+    editor = context.ChatContext.capture_message(submission_context, send_opts.context),
+    previous = state.last_sent_context and vim.deepcopy(state.last_sent_context),
+    selected = agent_model.capture_selection(state),
+  }
+end
+
+local function acquire_target(target, choices)
+  if target.session and not target.tab_id then
+    local connection = target.connection
+    if connection and connection:is_ready() then
+      return session_runtime.retain_session(connection, target.session)
     end
-    local windows = state.windows
-    local attempt = { tick = windows and windows.input_buf and state.ui.get_buffer_changedtick(windows.input_buf) }
+    return nil
+  end
+  return session_runtime
+    .ensure_session(
+      target.tab_id,
+      { connection = target.connection or state.opencode_server, location = target.location, choices = choices }
+    )
+    :await()
+end
+
+local function send_message(target, prompt, input, skill)
+  local tab_id, session = target.tab_id, target.session
+  if target.connection and state.opencode_server ~= target.connection then
+    return false
+  end
+  local owner = tab_id and session_tabs.get(tab_id)
+  if tab_id and (not owner or (owner.active_session and owner.active_session.id) ~= (session and session.id)) then
+    return false
+  end
+  if not tab_id and not session then
+    return false
+  end
+  local windows = owner and owner.windows or state.windows
+  local attempt
+  if not session and tab_id and not skill then
+    attempt = { tick = windows and windows.input_buf and state.ui.get_buffer_changedtick(windows.input_buf) }
     input_attempts[tab_id] = attempt
-    local runtime = session_tabs.get(tab_id)
-    if not runtime then
-      return false
-    end
-    session_tabs.sync(tab_id)
-    context.load()
-    local context_snapshot = context.snapshot()
-    session_tabs.set_context(context_snapshot)
-    snapshot = {
-      mode = runtime.current_mode,
-      model = runtime.current_model,
-      variant = runtime.current_variant,
-      context_config = vim.deepcopy(runtime.current_context_config),
-      context = context_snapshot,
-      last_sent_context = runtime.last_sent_context and vim.deepcopy(runtime.last_sent_context),
-    }
-    local lease = session_runtime.ensure_session(tab_id):await()
-    if not lease then
+  end
+  local send_opts, submission_context, captured = input.opts, input.context, input.editor
+  local allowed, err_msg = util.check_prompt_allowed(
+    config.prompt_guard,
+    vim.tbl_map(function(file)
+      return file.normalized
+    end, captured.files)
+  )
+  if not allowed then
+    log.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
+    return false
+  end
+  local lease = acquire_target(target, input.selected)
+  if not lease then
+    if attempt and tab_id then
       local buf = windows and windows.input_buf
       local current_tick = buf and state.ui.get_buffer_changedtick(buf)
       if
@@ -230,80 +270,77 @@ M.send_message = Promise.async(function(prompt, opts)
       then
         restore_prompt(tab_id, prompt)
       end
-      return false
-    end
-    observation = lease.observation
-    snapshot.session_id = lease.session.id
-    release_session = lease.release
-  else
-    local lease = session_runtime.ensure_session(tab_id):await()
-    if not lease then
-      return false
-    end
-    observation = lease.observation
-    release_session = lease.release
-  end
-
-  local function abandon(reason)
-    if release_session then
-      release_session()
-    end
-    if reason then
-      log.notify(reason, vim.log.levels.WARN)
     end
     return false
   end
-
-  local observed = observation:read()
-  local session_fact = observed.session
-  if not session_fact or not observed.sync or not observed.sync.session or observed.sync.session.state ~= 'current' then
-    return abandon('Session metadata is not ready')
-  end
-
-  if session_fact.parentID and config.child_readonly then
-    return abandon()
-  end
-
-  local mentioned_files = snapshot and (snapshot.context.mentioned_files or {})
-    or (context.get_context().mentioned_files or {})
-  local allowed, err_msg = util.check_prompt_allowed(config.prompt_guard, mentioned_files)
-
-  if not allowed then
-    log.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
-    return abandon()
-  end
-
-  local server = state.opencode_server
-  if not server then
-    log.notify('Not connected to OpenCode server', vim.log.levels.ERROR)
-    return abandon()
-  end
-
-  local pending = optimistic.begin(observation, prompt)
-  local prepared_ok, prepared = pcall(prepare_message, observation, prompt, vim.deepcopy(opts or {}), snapshot)
-  if not prepared_ok then
-    optimistic.finish(observation, pending, 'failed')
-    if release_session then
-      release_session()
+  local observation = lease.observation
+  local function send()
+    local observed = observation:read()
+    local session_fact = observed.session
+    if
+      not session_fact
+      or not observed.sync
+      or not observed.sync.session
+      or observed.sync.session.state ~= 'current'
+    then
+      log.notify('Session metadata is not ready', vim.log.levels.WARN)
+      return false
     end
-    error(prepared, 0)
+
+    if session_fact.parentID and config.child_readonly then
+      return false
+    end
+
+    observation:validate_message_options(send_opts, config.default_system_prompt)
+    if session and not skill and owns_session(nil, session.id) then
+      state.context.set_current_context_config(send_opts.context)
+      context.load()
+      if tab_id then
+        session_tabs.set_context(context.snapshot())
+      end
+    end
+    if skill then
+      local record = resolve_skill(lease, skill, target)
+      if lease.connection.protocol == 'v2' then
+        send_opts.skills = { { id = record.id } }
+      else
+        prompt = record.content .. (prompt ~= '' and '\n\n' .. prompt or '')
+      end
+    end
+    local pending = optimistic.begin(observation, prompt)
+    local prepared_ok, prepared = pcall(function()
+      local params = context.ChatContext.assemble_message(prompt, captured, input.previous, submission_context)
+      local selected = vim.tbl_extend('force', {}, lease.selection or input.selected)
+      return prepare_message(
+        observation,
+        send_opts,
+        selected,
+        submission_context,
+        params,
+        { connection = lease.connection, location = session_fact.location or target.location }
+      )
+    end)
+    if not prepared_ok then
+      optimistic.finish(observation, pending, 'failed')
+      error(prepared, 0)
+    end
+    return submit_message(observation, prompt, tab_id, session_fact.id, prepared, pending)
   end
   ---@type boolean, any
-  local ok, result = pcall(submit_message, observation, prompt, tab_id, session_fact.id, prepared, pending)
-  if release_session then
-    release_session()
-  end
+  local ok, result = pcall(send)
+  lease.release()
   if not ok then
     error(result, 0)
   end
   return result
+end
+
+M.send_message = Promise.async(function(prompt, opts)
+  return send_message(selected_target(), prompt, capture_submission(opts))
 end)
 
----@param connection OpencodeV1Connection|OpencodeV2Connection
----@param observation OpencodeObservation
----@param name string
----@param prompt? string
-local function run_skill(connection, observation, name, prompt)
+local function activate_skill(lease, skill, target)
+  local observation = lease.observation --[[@as OpencodeV2Observation]]
   local observed = observation:read()
   local session = observed.session
   if not session or not observed.sync or not observed.sync.session or observed.sync.session.state ~= 'current' then
@@ -312,64 +349,50 @@ local function run_skill(connection, observation, name, prompt)
   if session.parentID and config.child_readonly then
     return false
   end
-  local allowed, err_msg = util.check_prompt_allowed(config.prompt_guard, context.get_context().mentioned_files or {})
-  if not allowed then
-    log.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
+  if not session_runtime.is_prompting_allowed() then
     return false
   end
-  local directory = state.current_cwd
-  ---@cast directory string
-  local location = session.location or { directory = directory }
-  ---@type table[]
-  local skills
-  if connection.protocol == 'v2' then
-    local v2_connection = connection --[[@as OpencodeV2Connection]]
-    skills = v2_connection.operations
-      .list_skills(v2_connection, location, util.apply_path_map, util.apply_reverse_path_map)
-      :await()
-  else
-    local v1_connection = connection --[[@as OpencodeV1Connection]]
-    skills = v1_connection.operations
-      .list_skills(v1_connection, location, util.apply_path_map, util.apply_reverse_path_map)
-      :await()
-  end
+  local record = resolve_skill(lease, skill, target)
   if state.session.active_observation() ~= observation then
     error('Active session changed while loading skill')
   end
-  for _, skill in ipairs(skills) do
-    if skill.name == name then
-      if connection.protocol == 'v2' then
-        if prompt and prompt:match('%S') then
-          return M.send_message(prompt, { skills = { { id = skill.id } } }):await()
-        end
-        ---@cast observation OpencodeV2Observation
-        return observation:activate_skill(skill.id):await()
-      end
-      local message = skill.content
-      if prompt and prompt ~= '' then
-        message = message .. '\n\n' .. prompt
-      end
-      return M.send_message(message, {}):await()
-    end
-  end
-  error('Unknown skill: ' .. name)
+  return observation:activate_skill(record.id):await()
 end
 
----@param name string Skill name from the server catalog
+local function sends_prompt(connection, prompt)
+  return not connection or connection.protocol ~= 'v2' or (prompt and prompt:match('%S')) ~= nil
+end
+
+function M.skill_invocation()
+  return { target = selected_target(), input = capture_submission() }
+end
+
+---@param skill string|table Name or entry from the invocation target's catalog
 ---@param prompt? string User instructions; omitted or empty activates the skill directly
 --- Resolves after activation or prompt completion; rejects on catalog/activation failure.
-M.run_skill = Promise.async(function(name, prompt)
+M.run_skill = Promise.async(function(skill, prompt, invocation)
+  invocation = invocation or M.skill_invocation()
+  local target = invocation.target
   local connection = assert(state.opencode_server, 'Connection is not ready')
-  ---@cast connection OpencodeV1Connection|OpencodeV2Connection
-  if not state.active_session_tab and not state.active_session then
+  if not target.tab_id and not target.session then
     error('No active session observation')
   end
-  local lease = session_runtime.ensure_session():await()
+  if sends_prompt(connection, prompt) then
+    return send_message(target, prompt or '', invocation.input, skill)
+  end
+  if
+    (target.connection and connection ~= target.connection)
+    or (target.tab_id and target.tab_id ~= state.active_session_tab)
+    or (target.session and target.session.id) ~= (state.active_session and state.active_session.id)
+  then
+    return false
+  end
+  local lease = acquire_target(target, invocation.input.selected)
   if not lease then
     return false
   end
   ---@type boolean, any
-  local ok, result = pcall(run_skill, connection, lease.observation, name, prompt)
+  local ok, result = pcall(activate_skill, lease, skill, target)
   lease.release()
   if not ok then
     error(result, 0)

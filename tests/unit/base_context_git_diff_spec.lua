@@ -23,7 +23,7 @@ describe('Git diff context', function()
   it('returns staged changes', function()
     system.returns(Promise.new():resolve({ stdout = 'staged diff' }))
     assert.equals('staged diff', base_context.get_git_diff(enabled):wait())
-    assert.stub(system).was_called_with({ 'git', 'diff', '--cached', '--minimal' })
+    assert.stub(system).was_called_with({ 'git', 'diff', '--cached', '--minimal' }, { cwd = vim.fn.getcwd() })
   end)
 
   it('returns nil for an empty diff', function()

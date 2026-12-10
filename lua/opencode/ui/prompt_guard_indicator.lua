@@ -9,8 +9,13 @@ local context = require('opencode.context')
 ---@return boolean allowed
 ---@return string|nil error_message
 function M.get_status()
-  local mentioned_files = context.get_context().mentioned_files or {}
-  return util.check_prompt_allowed(config.prompt_guard, mentioned_files)
+  local candidates = context.ChatContext.file_candidates(context.get_context())
+  return util.check_prompt_allowed(
+    config.prompt_guard,
+    vim.tbl_map(function(file)
+      return file.normalized
+    end, candidates)
+  )
 end
 
 ---Check if guard will deny prompts

@@ -57,13 +57,29 @@ function M.actions.run_new_session(prompt, opts)
   return run_with_opts(prompt, opts)
 end
 
----@param name string
+---@param skill string|table
 ---@param prompt? string
-function M.actions.run_skill(name, prompt)
-  return session_runtime.open({ new_session = false, focus = 'output' }):and_then(function()
-    return require('opencode.services.messaging').run_skill(name, prompt)
-  end)
-end
+M.actions.run_skill = Promise.async(function(skill, prompt, invocation)
+  local messaging = require('opencode.services.messaging')
+  invocation = invocation or messaging.skill_invocation()
+  local target = invocation.target
+  if not target.tab_id and not target.session then
+    local opened = session_runtime.open_skill_target():await()
+    if not opened then
+      return false
+    end
+    invocation.target = opened
+    if type(skill) == 'table' then
+      skill = skill.name
+    end
+  elseif
+    target.tab_id == state.active_session_tab
+    and (target.session and target.session.id) == (state.active_session and state.active_session.id)
+  then
+    session_runtime.open({ new_session = false, focus = 'output' }):await()
+  end
+  return messaging.run_skill(skill, prompt, invocation):await()
+end)
 
 ---@param debug_action string
 local function run_debug_action(debug_action)
@@ -333,9 +349,9 @@ M.actions.submit_input_prompt = Promise.async(function()
 
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
   if input_content:match('^' .. key) then
-    local command, args = require('opencode.commands.slash').resolve_input(input_content)
+    local command, args = require('opencode.commands.slash').resolve_input(input_content, M.actions.run_skill)
     if command then
-      command.fn(args)
+      return command.fn(args)
     end
     return
   end

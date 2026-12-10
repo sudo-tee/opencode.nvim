@@ -20,36 +20,46 @@ local function sync_cache_connection()
   return connection
 end
 
-local resource = Promise.async(function(name, directory)
-  local state = require('opencode.state')
-  local connection = server_job.ensure_server():await()
-  sync_cache_connection()
+local resource = Promise.async(function(name, location, connection)
+  if not connection then
+    connection = server_job.ensure_server():await()
+    sync_cache_connection()
+  end
   local operation = connection and connection.operations and connection.operations[name]
   if type(operation) ~= 'function' then
     error('Connection does not support ' .. name)
   end
   return operation(
     connection,
-    { directory = directory or state.current_cwd or vim.fn.getcwd() },
+    location or { directory = require('opencode.state').current_cwd or vim.fn.getcwd() },
     util.apply_path_map,
     util.apply_reverse_path_map
   )
 end)
 
----@type fun(): Promise<OpencodeConfigFile|nil>
-M.get_opencode_config = Promise.async(function()
-  sync_cache_connection()
-  if not M.config_promise then
-    M.config_promise = Promise.retry(function()
-      return resource('get_config')
+---@type fun(target?: {connection:OpencodeServer, location:OpencodeLocation}): Promise<OpencodeConfigFile|nil>
+M.get_opencode_config = Promise.async(function(target)
+  local request
+  if not target then
+    sync_cache_connection()
+    request = M.config_promise
+  end
+  if not request then
+    request = Promise.retry(function()
+      return resource('get_config', target and target.location, target and target.connection)
     end, 3, 500)
+    if not target then
+      M.config_promise = request
+    end
   end
   local ok, result = pcall(function()
-    return M.config_promise:await()
+    return request:await()
   end)
 
   if not ok then
-    M.config_promise = nil
+    if M.config_promise == request then
+      M.config_promise = nil
+    end
     vim.notify('Error fetching Opencode config: ' .. vim.inspect(result), vim.log.levels.ERROR)
     return nil
   end
@@ -61,7 +71,7 @@ end)
 M.get_opencode_project = Promise.async(function(directory)
   sync_cache_connection()
   if directory then
-    return resource('get_current_project', directory):await()
+    return resource('get_current_project', { directory = directory }):await()
   end
   if not M.project_promise then
     M.project_promise = Promise.retry(function()
@@ -152,16 +162,18 @@ M.get_model_info = function(provider, model)
   return normalized
 end
 
----@type fun(): Promise<string[]>
-M.get_opencode_agents = Promise.async(function()
+---@type fun(target?: {connection:OpencodeServer, location:OpencodeLocation}): Promise<string[]>
+M.get_opencode_agents = Promise.async(function(target)
   local empty_agents = {}
   return Promise.retry(function()
-    return resource('list_primary_agents'):and_then(function(agents)
-      if agents and #agents > 0 then
-        return agents
+    return resource('list_primary_agents', target and target.location, target and target.connection):and_then(
+      function(agents)
+        if agents and #agents > 0 then
+          return agents
+        end
+        return Promise.new():reject(empty_agents)
       end
-      return Promise.new():reject(empty_agents)
-    end)
+    )
   end, 3, 500)
     :catch(function(err)
       if err == empty_agents then
@@ -177,9 +189,9 @@ M.get_subagents = Promise.async(function()
   return resource('list_subagents'):await() or {}
 end)
 
----@type fun(): Promise<table<string, table>|nil>
-M.get_user_commands = Promise.async(function()
-  return resource('get_user_commands'):await()
+---@type fun(directory?:string): Promise<table<string, table>|nil>
+M.get_user_commands = Promise.async(function(directory)
+  return resource('get_user_commands', directory and { directory = directory }):await()
 end)
 
 ---Does this opencode user command take arguments?

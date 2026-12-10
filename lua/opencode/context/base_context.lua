@@ -225,26 +225,13 @@ function M.get_current_selection(context_config, range)
     return nil
   end
 
-  -- Save current position and register state
-  local current_pos = vim.fn.getpos('.')
-  local old_reg = vim.fn.getreg('x')
-  local old_regtype = vim.fn.getregtype('x')
-
-  -- Capture selection text and position
-  vim.cmd('normal! "xy')
-  local text = vim.fn.getreg('x')
-
-  -- Get line numbers
-  vim.cmd('normal! `<')
-  local start_line = vim.fn.line('.')
-  vim.cmd('normal! `>')
-  local end_line = vim.fn.line('.')
-
-  -- Restore state
-  vim.fn.setreg('x', old_reg, old_regtype)
-  vim.cmd('normal! gv')
-  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Esc>', true, false, true), 'nx', true)
-  vim.fn.setpos('.', current_pos)
+  local anchor, cursor = vim.fn.getpos('v'), vim.fn.getpos('.')
+  local mode = vim.fn.mode()
+  local text = table.concat(vim.fn.getregion(anchor, cursor, { type = mode }), '\n')
+  if mode == 'V' then
+    text = text .. '\n'
+  end
+  local start_line, end_line = math.min(anchor[2], cursor[2]), math.max(anchor[2], cursor[2])
 
   if not text or text == '' then
     return nil
@@ -256,21 +243,23 @@ function M.get_current_selection(context_config, range)
   }
 end
 
----@param context_config? OpencodeContextConfig
----@return string|nil
-M.get_git_diff = Promise.async(function(context_config)
-  if not M.is_context_enabled('git_diff', context_config) then
-    return nil
-  end
-
+local function staged_diff(directory)
   -- Optional context must not prevent sending from non-repositories or after Git failures.
   local ok, output = pcall(function()
-    return Promise.system({ 'git', 'diff', '--cached', '--minimal' }):await()
+    return Promise.system({ 'git', 'diff', '--cached', '--minimal' }, { cwd = directory }):await()
   end)
   if not ok or output.stdout == '' then
     return nil
   end
   return output.stdout
+end
+
+M.staged_diff = staged_diff
+
+M.get_git_diff = Promise.async(function(context_config)
+  if M.is_context_enabled('git_diff', context_config) then
+    return staged_diff(vim.fn.getcwd())
+  end
 end)
 
 ---@param file table

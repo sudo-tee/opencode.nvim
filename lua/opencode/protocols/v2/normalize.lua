@@ -746,7 +746,10 @@ end
 
 local function append_user_file(entry, file, index, text)
   shape(file, {}, 'invalid file attachment')
-  local source_kind = type(file.name) == 'string' and file.name:match('^editor%-context:([%a_]+)') or nil
+  local source_kind, source_name
+  if type(file.name) == 'string' then
+    source_kind, source_name = file.name:match('^editor%-context:([^:]+):?(.*)$')
+  end
   local context_name = source_kind and (editor_context_wire_types[source_kind] or source_kind)
 
   local part
@@ -755,8 +758,14 @@ local function append_user_file(entry, file, index, text)
   else
     -- Editor-context attachments are mapped to the same contract as V1 synthetic parts.
     editor_context_file_shape:parse(file, 'V2 observation: invalid editor context attachment')
-    local context_entry, decode_err =
-      shared_decode_editor_context(context_name, vim.base64.decode(file.data), file.name, true, file.ignored)
+    local context_entry, decode_err = shared_decode_editor_context(
+      context_name,
+      vim.base64.decode(file.data),
+      file.name,
+      true,
+      file.ignored,
+      source_name ~= '' and source_name or nil
+    )
     v.expect(not decode_err, 'V2 observation: ' .. tostring(decode_err))
     v.expect(context_entry ~= nil, 'V2 observation: invalid ' .. tostring(context_name) .. ' editor context attachment')
     ---@cast context_entry table

@@ -1102,6 +1102,8 @@ describe('V2 protocol editor-context attachments', function()
         files = {
           attachment('editor-context:buffer:lua/a.lua', 'print(1)'),
           attachment('editor-context:git_diff', 'diff --git a b'),
+          attachment('editor-context:provider:tool:notes', 'provider text'),
+          attachment('editor-context:future:note', 'future text'),
           attachment(
             'editor-context:cursor',
             vim.json.encode({ context_type = 'cursor-data', line = 1, column = 2, line_content = 'x' })
@@ -1134,24 +1136,61 @@ describe('V2 protocol editor-context attachments', function()
         kinds[#kinds + 1] = content.source.kind
       end
     end
-    assert.same({ 'buffer', 'git_diff', 'cursor', 'diagnostics', 'review_comment' }, kinds)
+    assert.same({ 'buffer', 'git_diff', 'provider', 'attachment', 'cursor', 'diagnostics', 'review_comment' }, kinds)
+    local entry = state.entries_by_id['msg-user']
+    local formatter = require('opencode.ui.formatter')
+    assert.equals('tool:notes', entry.content[4].source.file_name)
+    assert.equals('provider text', formatter.format_part(entry.content[4], entry, true).lines[2])
+    assert.equals('future text', formatter.format_part(entry.content[5], entry, true).lines[2])
   end)
 
-  it('still rejects an attachment name that maps to no editor context type', function()
+  it('renders an attachment with an unknown editor context type as plain text', function()
     local observed = observation('ses-target')
-    local ok, err = pcall(observation_module.ingest_snapshot, observed, {
+    observation_module.ingest_snapshot(observed, {
       {
         id = 'msg-user',
         type = 'user',
         time = { created = 100 },
         text = 'x',
-        files = { { data = 'YQ==', mime = 'text/plain', source = { type = 'inline' }, name = 'editor-context:bogus' } },
+        files = {
+          { data = 'YQ==', mime = 'text/plain', source = { type = 'inline' }, name = 'editor-context:bogus' },
+        },
         agents = {},
         skills = {},
       },
     })
 
-    assert.is_false(ok)
-    assert.matches('unsupported editor context type: bogus', tostring(err))
+    local entry = observed:read().entries_by_id['msg-user']
+    assert.equals('current', observed:read().sync.messages.state)
+    local output = require('opencode.ui.formatter').format_part(entry.content[2], entry, true)
+    assert.same('bogus', output.lines[1])
+    assert.same('a', output.lines[2])
+  end)
+
+  it('maps provider attachments to text context with their display name', function()
+    local observed = observation('ses-target')
+    observation_module.ingest_snapshot(observed, {
+      {
+        id = 'msg-user',
+        type = 'user',
+        time = { created = 100 },
+        text = 'x',
+        files = {
+          {
+            data = vim.base64.encode('provider output'),
+            mime = 'text/plain',
+            source = { type = 'inline' },
+            name = 'editor-context:provider:diagnostics',
+          },
+        },
+        agents = {},
+        skills = {},
+      },
+    })
+
+    local context_entry = observed:read().entries_by_id['msg-user'].content[2]
+    assert.equals('editor_context', context_entry.kind)
+    assert.same({ kind = 'provider', file_name = 'diagnostics', media_type = 'text/plain' }, context_entry.source)
+    assert.equals('provider output', context_entry.text)
   end)
 end)

@@ -137,10 +137,8 @@ local function prompt_has_reference(prompt, reference)
 end
 
 ---@param comment OpencodeContextReviewComment
----@param hint? OpencodeReviewCommentResolution
-local function capture_review_comment(comment, hint)
-  local resolution = require('opencode.review_anchor').current(comment, hint)
-  comment.resolution = resolution
+---@param resolution OpencodeReviewCommentResolution
+local function capture_review_comment(comment, resolution)
   local current = resolution.status ~= 'exact'
       and {
         status = resolution.status,
@@ -158,32 +156,14 @@ local function capture_review_comment(comment, hint)
   }
 end
 
----@param left OpencodeContextSelection|nil
----@param right OpencodeContextSelection|nil
----@return boolean
-local function is_same_selection(left, right)
-  return (
-    left
-    and right
-    and left.file
-    and right.file
-    and left.file.path == right.file.path
-    and left.lines == right.lines
-  ) == true
-end
-
 ---@param path string
----@param prompt? string
 ---@return table
-local function capture_file(path, prompt)
+local function capture_file(path)
   local rel_path = vim.fn.fnamemodify(path, ':~:.')
   local filename = vim.fn.fnamemodify(path, ':t')
   if filename:match('^pasted_image_') then
     rel_path = filename
   end
-  local mention = '@' .. rel_path
-  local pos = prompt and prompt:find(mention, 1, true)
-
   local ext = vim.fn.fnamemodify(path, ':e'):lower()
   local mime_type = 'text/plain'
   if ext == 'png' then
@@ -198,15 +178,11 @@ local function capture_file(path, prompt)
     mime_type = 'video/mp4'
   end
 
-  local file = {
+  return {
     name = rel_path,
     media_type = mime_type,
     server_uri = vim.uri_from_fname(util.apply_path_map(path)),
   }
-  if pos then
-    file.mention = { start_byte = pos - 1, end_byte = pos - 1 + #mention }
-  end
-  return file
 end
 
 ---@param selection OpencodeContextSelection
@@ -264,17 +240,14 @@ local function capture_cursor_data(cursor_data, get_current_buf)
   }
 end
 
----@param agent string
+---@param item table
 ---@param prompt string
----@return table
-local function capture_agent(agent, prompt)
-  local mention = '@' .. agent
-  local pos = prompt:find(mention)
-  local result = { name = agent }
+local function attach_mention(item, prompt)
+  local mention = '@' .. item.name
+  local pos = prompt:find(mention, 1, true)
   if pos then
-    result.mention = { start_byte = pos - 1, end_byte = pos - 1 + #mention }
+    item.mention = { start_byte = pos - 1, end_byte = pos - 1 + #mention }
   end
-  return result
 end
 
 ---@param buf integer
@@ -412,7 +385,7 @@ function M.unload_attachments(selections)
   for _, selection in ipairs(selections or {}) do
     local already_cleared = false
     for _, cleared_selection in ipairs(cleared_selections) do
-      if is_same_selection(selection, cleared_selection) then
+      if vim.deep_equal(selection, cleared_selection) then
         already_cleared = true
         break
       end
@@ -452,7 +425,7 @@ function M.consume_attachments(sent, target)
   for _, selection in ipairs(target.selections or {}) do
     local consumed = false
     for _, sent_selection in ipairs(sent.selections or {}) do
-      consumed = consumed or is_same_selection(selection, sent_selection)
+      consumed = consumed or vim.deep_equal(selection, sent_selection)
     end
     if not consumed then
       remaining[#remaining + 1] = selection
@@ -461,13 +434,13 @@ function M.consume_attachments(sent, target)
   target.selections = remaining
   target.review_comments = vim.tbl_filter(function(comment)
     for _, sent_comment in ipairs(sent.review_comments or {}) do
-      if comment.id == sent_comment.id then
+      if comment.id == sent_comment.id and comment.comment == sent_comment.comment then
         return false
       end
     end
     return true
   end, target.review_comments or {})
-  if is_same_selection({ file = target.current_file, lines = '' }, { file = sent.current_file, lines = '' }) then
+  if target.current_file and sent.current_file and target.current_file.path == sent.current_file.path then
     set_file_sent_timestamps(target.current_file)
   end
   if target == M.context then
@@ -636,7 +609,7 @@ function M.load()
         local selection = base_context.new_selection(selection_file, current_selection.text, current_selection.lines)
         local was_cleared = false
         for _, cleared_selection in ipairs(selections_cleared_by_send) do
-          if is_same_selection(selection, cleared_selection) then
+          if vim.deep_equal(selection, cleared_selection) then
             was_cleared = true
             break
           end
@@ -700,55 +673,141 @@ function M.delta_context(payloads, previous_context, submission_context)
   return delta
 end
 
---- Capture the protocol-independent input for one submission.
----@param prompt string The user's instruction/prompt
----@param opts? { range?: { start: integer, stop: integer }, context_config?: OpencodeContextConfig, previous_context?: OpencodeContext, submission_context?: OpencodeContext }
----@return table
-M.format_message = Promise.async(function(prompt, opts)
-  opts = opts or {}
-  local context_config = opts.context_config
-  local previous_context = opts.previous_context
-  local submission_context = opts.submission_context
-  local context_data = submission_context or M.context
-  local review_comments = submission_context and (submission_context.review_comments or {}) or M.get_review_comments()
+---@param data OpencodeContext
+---@param context_config? OpencodeContextConfig
+---@return {path:string, normalized:string, explicit:boolean, part?:table}[]
+function M.file_candidates(data, context_config)
+  local candidates, seen = {}, {}
+  local function add(path, explicit)
+    local normalized = vim.fn.resolve(vim.fn.fnamemodify(path, ':p'))
+    if not seen[normalized] then
+      seen[normalized] = true
+      candidates[#candidates + 1] = { path = path, normalized = normalized, explicit = explicit }
+    end
+  end
+  for _, path in ipairs(data.mentioned_files or {}) do
+    add(path, true)
+  end
+  if data.current_file and base_context.is_context_enabled('current_file', context_config) then
+    add(data.current_file.path, false)
+  end
+  return candidates
+end
+
+---@param context_config? OpencodeContextConfig
+---@return OpencodeContext
+function M.submission_snapshot(context_config)
+  local snapshot = vim.deepcopy(M.context)
+  local buf = base_context.get_current_buf()
+  if buf then
+    local current_file = base_context.get_current_file(buf, context_config)
+    if M.should_update_current_file(current_file) then
+      snapshot.current_file = current_file
+    end
+  end
+  return snapshot
+end
+
+---@param context_data OpencodeContext
+---@param context_config? OpencodeContextConfig
+---@param range? {start:integer,stop:integer}
+function M.capture_message(context_data, context_config, range)
   local buf, win = base_context.get_current_buf()
-  local range = opts.range
-  local captured = { text = prompt, context = {}, files = {}, agents = {} }
-  ---@type OpencodeAutomaticContextPayload[]
-  local automatic_context = {}
-
-  for _, file_path in ipairs(context_data.mentioned_files or {}) do
-    captured.files[#captured.files + 1] = capture_file(file_path, prompt)
+  local candidates = M.file_candidates(context_data, context_config)
+  local captured = {
+    files = candidates,
+    agents = context_data.mentioned_subagents or {},
+    selections = {},
+    automatic = {},
+    review_comments = context_data.review_comments or {},
+    comment_files = {},
+    auto_review = base_context.is_context_enabled('review_comments', context_config),
+    session_id = state.active_session and state.active_session.id,
+    connection = state.opencode_server,
+  }
+  for _, file in ipairs(candidates) do
+    if file.explicit or (buf and context_data.current_file and not context_data.current_file.sent_at) then
+      file.part = capture_file(file.path)
+    end
   end
-
-  for _, agent in ipairs(context_data.mentioned_subagents or {}) do
-    captured.agents[#captured.agents + 1] = capture_agent(agent, prompt)
+  for _, comment in ipairs(captured.review_comments) do
+    if not captured.comment_files[comment.file] then
+      captured.comment_files[comment.file] = {
+        label = vim.fn.fnamemodify(comment.file, ':~:.'),
+        normalized = vim.fn.resolve(vim.fn.fnamemodify(comment.file, ':p')),
+        lines = require('opencode.review_anchor').read_lines(comment.file),
+      }
+    end
   end
+  if not buf then
+    return captured
+  end
+  local selections = {}
+  if base_context.is_context_enabled('selection', context_config) then
+    local file = base_context.get_current_file_for_selection(buf)
+    if file then
+      if range then
+        local first, last = math.floor(range.start), math.floor(range.stop)
+        selections[#selections + 1] = base_context.new_selection(
+          file,
+          table.concat(vim.api.nvim_buf_get_lines(buf, first - 1, last, false), '\n'),
+          ('%d-%d'):format(first, last)
+        )
+      end
+      local visual = base_context.get_current_selection(context_config)
+      if visual then
+        selections[#selections + 1] = base_context.new_selection(file, visual.text, visual.lines)
+      end
+    end
+    vim.list_extend(selections, context_data.selections or {})
+  end
+  for _, selection in ipairs(selections) do
+    captured.selections[#captured.selections + 1] = {
+      part = capture_selection(selection),
+      path = selection.file and vim.fn.resolve(vim.fn.fnamemodify(selection.file.path, ':p')),
+    }
+  end
+  local automatic_context = captured.automatic
+  if base_context.is_context_enabled('buffer', context_config) then
+    local buffer = capture_buffer(buf)
+    automatic_context[#automatic_context + 1] = { key = 'buffer', part = buffer, present = true, cleared = buffer }
+  end
+  local diag_range = range and { start_line = math.floor(range.start) - 1, end_line = math.floor(range.stop) - 1 }
+  local diagnostics = M.get_diagnostics(buf, context_config, diag_range)
+  if diagnostics then
+    local part = capture_diagnostics(diagnostics, diag_range)
+    automatic_context[#automatic_context + 1] =
+      { key = 'diagnostics', part = part, present = #diagnostics > 0, cleared = part }
+  end
+  local cursor = base_context.get_current_cursor_data(buf, win, context_config)
+  if cursor then
+    local part = capture_cursor_data(cursor, function()
+      return buf
+    end)
+    automatic_context[#automatic_context + 1] = { key = 'cursor_data', part = part, present = true, cleared = part }
+  end
+  if base_context.is_context_enabled('git_diff', context_config) then
+    captured.git_directory = vim.fn.getcwd()
+  end
+  return captured
+end
 
-  ---@type table<string, boolean>
-  local review_comment_files = {}
-  local auto_review_comments = base_context.is_context_enabled('review_comments', context_config)
+function M.assemble_message(prompt, captured, previous_context, submission_context)
+  local request = { text = prompt, context = {}, files = {}, agents = {} }
+  local covered_paths = {}
+  local connection, session_id = captured.connection, captured.session_id
   ---@type table<string, { context_type: string, file: string, comments: table[], note: string }>
   local by_file = {}
   ---@type string[]
   local order = {}
   local diffs_by_range = {}
-  for _, comment in ipairs(review_comments or {}) do
+  for _, comment in ipairs(captured.review_comments) do
     local reference = M.review_comment_reference(comment.id)
-    local is_current_session = submission_context ~= nil
-      or not state.active_session
-      or comment.session_id == state.active_session.id
-    if is_current_session and (auto_review_comments or prompt_has_reference(prompt, reference)) then
+    local is_current_session = submission_context ~= nil or not session_id or comment.session_id == session_id
+    if is_current_session and (captured.auto_review or prompt_has_reference(prompt, reference)) then
       local hint
-      local connection = state.opencode_server
       local end_message = comment.to or comment.from
-      if
-        end_message
-        and connection
-        and connection.protocol == 'v2'
-        and state.active_session
-        and state.active_session.id == comment.session_id
-      then
+      if end_message and connection and connection.protocol == 'v2' and session_id == comment.session_id then
         if diffs_by_range[end_message] == nil then
           local ok, files = pcall(function()
             return connection.operations
@@ -764,7 +823,8 @@ M.format_message = Promise.async(function(prompt, opts)
           end
         end
       end
-      local rel_path = vim.fn.fnamemodify(comment.file, ':~:.')
+      local file = captured.comment_files[comment.file]
+      local rel_path = file.label
       local group = by_file[rel_path]
       if not group then
         group = {
@@ -777,112 +837,41 @@ M.format_message = Promise.async(function(prompt, opts)
         by_file[rel_path] = group
         order[#order + 1] = rel_path
       end
-      group.comments[#group.comments + 1] = capture_review_comment(comment, hint)
-      review_comment_files[vim.fn.resolve(vim.fn.fnamemodify(comment.file, ':p'))] = true
+      local resolution = file.lines and require('opencode.review_anchor').resolve(comment, file.lines, hint)
+        or { status = 'missing_file' }
+      group.comments[#group.comments + 1] = capture_review_comment(comment, resolution)
+      covered_paths[file.normalized] = true
     end
   end
   for _, file in ipairs(order) do
-    captured.context[#captured.context + 1] = {
+    request.context[#request.context + 1] = {
       text = vim.json.encode(by_file[file]),
       source = { kind = 'review_comment', file_name = file },
     }
   end
-
-  if not buf then
-    return captured
+  for _, selection in ipairs(captured.selections) do
+    if selection.path then
+      covered_paths[selection.path] = true
+    end
+    request.context[#request.context + 1] = selection.part
   end
-
-  local selections = {}
-  if base_context.is_context_enabled('selection', context_config) then
-    if range and range.start and range.stop then
-      local file = base_context.get_current_file_for_selection(buf)
-      if file then
-        local selection = base_context.new_selection(
-          file,
-          table.concat(
-            vim.api.nvim_buf_get_lines(buf, math.floor(range.start) - 1, math.floor(range.stop), false),
-            '\n'
-          ),
-          string.format('%d-%d', math.floor(range.start), math.floor(range.stop))
-        )
-        table.insert(selections, selection)
+  for _, file in ipairs(captured.files) do
+    if file.part and (file.explicit or not covered_paths[file.normalized]) then
+      local part = vim.tbl_extend('force', {}, file.part)
+      if file.explicit then
+        attach_mention(part, prompt)
       end
-    end
-
-    local current_selection = base_context.get_current_selection(context_config)
-    if current_selection then
-      local file = base_context.get_current_file_for_selection(buf)
-      if file then
-        local selection = base_context.new_selection(file, current_selection.text, current_selection.lines)
-        table.insert(selections, selection)
-      end
-    end
-
-    for _, sel in ipairs(context_data.selections or {}) do
-      table.insert(selections, sel)
+      request.files[#request.files + 1] = part
     end
   end
-
-  local current_file_selected = context_data.current_file
-      and review_comment_files[vim.fn.resolve(vim.fn.fnamemodify(context_data.current_file.path, ':p'))]
-    or false
-  for _, selection in ipairs(selections) do
-    if context_data.current_file and selection.file and selection.file.path == context_data.current_file.path then
-      current_file_selected = true
-      break
-    end
+  for _, name in ipairs(captured.agents) do
+    local agent = { name = name }
+    attach_mention(agent, prompt)
+    request.agents[#request.agents + 1] = agent
   end
-
-  if
-    base_context.is_context_enabled('current_file', context_config)
-    and context_data.current_file
-    and not context_data.current_file.sent_at
-    and not current_file_selected
-  then
-    captured.files[#captured.files + 1] = capture_file(context_data.current_file.path)
-  end
-
-  for _, selection in ipairs(selections) do
-    captured.context[#captured.context + 1] = capture_selection(selection)
-  end
-
-  if base_context.is_context_enabled('buffer', context_config) then
-    local buffer = capture_buffer(buf)
-    automatic_context[#automatic_context + 1] = { key = 'buffer', part = buffer, present = true, cleared = buffer }
-  end
-
-  local diag_range = nil
-  if range then
-    diag_range = { start_line = math.floor(range.start) - 1, end_line = math.floor(range.stop) - 1 }
-  end
-  local diagnostics = M.get_diagnostics(buf, context_config, diag_range)
-  if diagnostics then
-    local diagnostic_context = capture_diagnostics(diagnostics, diag_range)
-    automatic_context[#automatic_context + 1] = {
-      key = 'diagnostics',
-      part = diagnostic_context,
-      present = #diagnostics > 0,
-      cleared = diagnostic_context,
-    }
-  end
-
-  if base_context.is_context_enabled('cursor_data', context_config) then
-    local cursor_data = base_context.get_current_cursor_data(buf, win, context_config)
-    if cursor_data then
-      local cursor_context = capture_cursor_data(cursor_data, function()
-        return buf
-      end)
-      automatic_context[#automatic_context + 1] = {
-        key = 'cursor_data',
-        part = cursor_context,
-        present = true,
-        cleared = cursor_context,
-      }
-    end
-  end
-
-  if base_context.is_context_enabled('git_diff', context_config) then
-    local diff_text = base_context.get_git_diff(context_config):await()
+  local automatic_context = vim.list_slice(captured.automatic)
+  if captured.git_directory then
+    local diff_text = base_context.staged_diff(captured.git_directory)
     local git_diff = capture_git_diff(diff_text or '')
     automatic_context[#automatic_context + 1] = {
       key = 'git_diff',
@@ -892,8 +881,14 @@ M.format_message = Promise.async(function(prompt, opts)
     }
   end
 
-  vim.list_extend(captured.context, M.delta_context(automatic_context, previous_context, submission_context))
-  return captured
+  vim.list_extend(request.context, M.delta_context(automatic_context, previous_context, submission_context))
+  return request
+end
+
+M.format_message = Promise.async(function(prompt, opts)
+  opts = opts or {}
+  local captured = M.capture_message(opts.submission_context or M.context, opts.context_config, opts.range)
+  return M.assemble_message(prompt, captured, opts.previous_context, opts.submission_context)
 end)
 
 return M

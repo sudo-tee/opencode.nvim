@@ -5,7 +5,6 @@ local util = require('opencode.util')
 local Promise = require('opencode.promise')
 local CursorSpinner = require('opencode.quick_chat.spinner')
 local session_runtime = require('opencode.services.session_runtime')
-local agent_model = require('opencode.services.agent_model')
 
 local M = {}
 
@@ -320,12 +319,12 @@ end
 
 --- Creates protocol-independent submission parameters for quick chat
 ---@param message string The user message
----@param buf integer Buffer handle
 ---@param range table|nil Range information
 ---@param context_config OpencodeContextConfig Context configuration
 ---@param options table Options including model and agent
+---@param selected OpencodeSessionSelection
 ---@return table params Submission parameters
-local create_message = Promise.async(function(message, buf, range, context_config, options)
+local create_message = Promise.async(function(message, range, context_config, options, selected)
   local quick_chat_config = config.quick_chat or {}
 
   local format_opts = { context_config = context_config }
@@ -344,8 +343,7 @@ local create_message = Promise.async(function(message, buf, range, context_confi
     agents = {},
   }
 
-  local current_model = agent_model.initialize_current_model():await()
-  local target_model = options.model or quick_chat_config.default_model or current_model
+  local target_model = options.model or quick_chat_config.default_model or selected.model
   if target_model then
     local provider, model = target_model:match('^(.-)/(.+)$')
     if provider and model then
@@ -353,13 +351,7 @@ local create_message = Promise.async(function(message, buf, range, context_confi
     end
   end
 
-  local target_agent = options.agent or quick_chat_config.default_agent
-  if not target_agent and agent_model.ensure_current_mode():await() then
-    target_agent = state.current_mode
-  end
-  if target_agent then
-    params.agent = target_agent
-  end
+  params.agent = options.agent or quick_chat_config.default_agent or selected.mode
 
   return params
 end)
@@ -423,7 +415,7 @@ M.quick_chat = Promise.async(function(message, options, range)
 
     local context_config =
       vim.tbl_deep_extend('force', create_context_config(range ~= nil), options.context_config or {})
-    local params = create_message(message, buf, range, context_config, options):await()
+    local params = create_message(message, range, context_config, options, detached.selection):await()
     local request = observation:request_reply(params)
     quick_chat_session_info.reply_waiter = request
     local response = request.promise:await()

@@ -219,18 +219,26 @@ describe('Derived context recipe', function()
     session_runtime.check_cwd()
     assert.equals(target_a, state.current_cwd)
     vim.api.nvim_exec_autocmds('ShellCmdPost', { group = group })
-    assert.equals(target_a, queries[#queries].cwd)
-    queries[#queries].pending:resolve({ stdout = 'A staged' })
+    for _, q in ipairs(queries) do
+      if q.cwd == target_a then
+        q.pending:resolve({ stdout = 'A staged' })
+      end
+      if q.cwd == editor then
+        q.pending:resolve({ stdout = 'editor staged' })
+      end
+    end
     assert.is_true(vim.wait(1000, function()
-      return #collect.git_diff({ cwd = target_a }) > 0
+      return #collect.git_diff({ cwd = target_a }) > 0 and #collect.git_diff({ cwd = editor }) > 0
     end))
-    assert.same({}, collect.git_diff({ cwd = editor }))
+    assert.same({ { text = 'A staged' } }, collect.git_diff({ cwd = target_a }))
+    assert.same({ { text = 'editor staged' } }, collect.git_diff({ cwd = editor }))
 
     local c = tabs.create({ id = 'recipe-pinned-c', location = { directory = target_c } })
-    c.bound_directory, c.current_cwd = target_c, target_c
+    -- Do not wake the recipe via current_cwd: the new session's location wins over the tab cwd.
+    c.current_cwd = target_a
     tabs.activate(c)
     assert.equals(editor, vim.fn.getcwd())
-    assert.equals(target_c, state.current_cwd)
+    assert.equals(target_a, state.current_cwd)
     assert.same({}, collect.git_diff({ cwd = target_c }))
     assert.is_true(vim.wait(1000, function()
       return queries[#queries].cwd == target_c
@@ -241,6 +249,7 @@ describe('Derived context recipe', function()
     end))
     assert.same({ { text = 'C staged' } }, collect.git_diff({ cwd = target_c }))
     assert.same({}, collect.git_diff({ cwd = target_a }))
+    assert.same({ { text = 'editor staged' } }, collect.git_diff({ cwd = editor }))
     tabs.remove(c)
     tabs.remove(a)
   end)

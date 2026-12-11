@@ -529,20 +529,33 @@ end
 
 ---@param data OpencodeContext
 ---@param context_config? OpencodeContextConfig
----@return {path:string, explicit:boolean, normalized?:string, part?:table}[]
-function M.file_candidates(data, context_config, provider_plan)
-  local candidates, seen = {}, {}
+---@param buf? integer
+---@return {path:string, explicit:boolean, normalized:string, covered:boolean, attach:boolean, part?:table}[]
+function M.file_candidates(data, context_config, provider_plan, buf)
+  local candidates, seen, attached = {}, {}, {}
+  local current = base_context.is_context_enabled('current_file', context_config) and data.current_file
+  -- Keep every spelling for the guard; only one whole-file part can represent a resolved path.
   local function add(path, explicit)
     if not seen[path] then
       seen[path] = true
-      candidates[#candidates + 1] = { path = path, explicit = explicit }
+      local normalized = vim.fn.resolve(vim.fn.fnamemodify(path, ':p'))
+      local covered = provider_plan.covered[normalized] == true
+      local send_current = current and buf and path == current.path and not current.sent_at
+      local attach = not covered
+        and not attached[normalized]
+        and (explicit or send_current or provider_plan.files[normalized]) == true
+      candidates[#candidates + 1] =
+        { path = path, explicit = explicit, normalized = normalized, covered = covered, attach = attach }
+      if attach then
+        attached[normalized] = true
+      end
     end
   end
   for _, path in ipairs(data.mentioned_files or {}) do
     add(path, true)
   end
-  if data.current_file and base_context.is_context_enabled('current_file', context_config) then
-    add(data.current_file.path, false)
+  if current then
+    add(current.path, false)
   end
   for _, path in ipairs(provider_plan.references) do
     add(path, false)
@@ -581,11 +594,8 @@ local function provider_context(target, range)
 end
 
 function M.preview_providers()
-  return providers.plan(
-    provider_context(state.session.submission_target()),
-    nil,
-    state.last_sent_context and state.last_sent_context.automatic_context
-  )
+  local ctx = provider_context(state.session.submission_target())
+  return providers.plan(ctx, nil, state.last_sent_context and state.last_sent_context.automatic_context), ctx.buf
 end
 
 ---@param context_data OpencodeContext
@@ -596,7 +606,7 @@ function M.capture_message(context_data, context_config, range, previous_context
   local buf = ctx.buf
   local plan = providers.plan(ctx, context_config, previous_context and previous_context.automatic_context)
   local captured = {
-    files = M.file_candidates(context_data, context_config, plan),
+    files = M.file_candidates(context_data, context_config, plan, buf),
     providers = plan,
     agents = context_data.mentioned_subagents or {},
     selections = {},
@@ -606,19 +616,9 @@ function M.capture_message(context_data, context_config, range, previous_context
     session_id = ctx.session_id,
     connection = state.opencode_server,
   }
-  -- Guards see every attached spelling; the request needs only one part per resolved file.
-  local attached = {}
   for _, file in ipairs(captured.files) do
-    local path = vim.fn.resolve(vim.fn.fnamemodify(file.path, ':p'))
-    local current = context_data.current_file
-    local send_current = buf
-      and current
-      and file.path == current.path
-      and not current.sent_at
-      and base_context.is_context_enabled('current_file', context_config)
-    if not attached[path] and not plan.covered[path] and (file.explicit or send_current or plan.files[path]) then
-      file.normalized, file.part = path, capture_file(file.path)
-      attached[path] = true
+    if file.attach then
+      file.part = capture_file(file.path)
     end
   end
   for _, comment in ipairs(captured.review_comments) do

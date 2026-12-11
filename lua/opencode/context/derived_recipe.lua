@@ -35,52 +35,64 @@ function M.setup(opencode)
     end,
   })
 
-  ---@type {cwd:string,text?:string}?
-  local latest
+  ---@type table<string,{text?:string}>
+  local diffs = {}
   opencode.register_context_provider({
     name = 'git_diff',
     collect = function(ctx)
-      if latest and latest.cwd == ctx.cwd and latest.text then
-        return { { text = latest.text } }
+      local diff = diffs[ctx.cwd]
+      if diff and diff.text then
+        return { { text = diff.text } }
       end
       return {}
     end,
   })
 
   local function update_diff(cwd)
-    local query = { cwd = cwd }
-    local previous = latest
-    latest = query
+    local query = {}
+    local previous = diffs[cwd]
+    diffs[cwd] = query
     if previous and previous.text then
       opencode.refresh_context()
     end
     Promise.spawn(function()
-      local text = base.staged_diff(query.cwd)
-      if latest == query and text then
+      local text = base.staged_diff(cwd)
+      if diffs[cwd] == query and text then
         query.text = text
         opencode.refresh_context()
       end
     end)
   end
 
-  local function target_directory()
-    return state.current_cwd or vim.fn.getcwd()
-  end
-
-  local function select_directory()
-    local cwd = target_directory()
-    if not latest or latest.cwd ~= cwd then
-      update_diff(cwd)
+  local function sync_diffs(refresh)
+    local current = state.session.submission_target().location.directory
+    local new = state.session.submission_target(true).location.directory
+    for cwd in pairs(diffs) do
+      if cwd ~= current and cwd ~= new then
+        diffs[cwd] = nil
+      end
+    end
+    if refresh or not diffs[current] then
+      update_diff(current)
+    end
+    if current ~= new and (refresh or not diffs[new]) then
+      update_diff(new)
     end
   end
 
+  local function select_directories()
+    sync_diffs(false)
+  end
   local group = vim.api.nvim_create_augroup('OpencodeDerivedContext', { clear = true })
-  state.store.subscribe('current_cwd', select_directory)
-  vim.api.nvim_create_autocmd('DirChanged', { group = group, callback = select_directory })
+  state.store.subscribe('active_session', select_directories)
+  state.store.subscribe('active_session_tab', select_directories)
+  state.store.subscribe('current_cwd', select_directories)
+  state.store.subscribe('opencode_server', select_directories)
+  vim.api.nvim_create_autocmd('DirChanged', { group = group, callback = select_directories })
   vim.api.nvim_create_autocmd({ 'FocusGained', 'ShellCmdPost', 'TermLeave' }, {
     group = group,
     callback = function()
-      update_diff(target_directory())
+      sync_diffs(true)
     end,
   })
   vim.api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI', 'DiagnosticChanged' }, {
@@ -91,7 +103,7 @@ function M.setup(opencode)
       end
     end,
   })
-  select_directory()
+  select_directories()
 end
 
 return M

@@ -24,11 +24,12 @@ Each row has a setting under `context`; see
 all automatic context. Cursor data, diagnostics, and staged diffs use the
 same [context provider API](extensions.md#context-providers) as recipes.
 
-The Git recipe checks the index when the plugin starts, the target directory
-changes, Neovim regains focus, a shell command finishes, or you leave a
-terminal buffer. It prepares the result even when attachments are off, so a
-one-off `:Opencode run explain #git_diff` can use it without waiting for Git.
-An index change made by another process is not visible until the next check.
+If a chat is pinned to project A while the editor is in B, `:Opencode run`
+uses A's staged diff and `:Opencode run_new` uses B's. The Git recipe prepares
+both in the background, even when attachments are off, so either command can
+request `#git_diff` without waiting for Git. If the target's query has not
+finished, the prompt goes without a diff. An external index change is picked
+up on the next refresh, for example when Neovim regains focus.
 
 ## Add a selection
 
@@ -78,7 +79,11 @@ The plugin avoids sending the same thing twice in a session:
   will be sent with the next prompt.
 - Diagnostics, cursor data, buffer, and git diff are re-sent only when their
   contents change.
-- Mentioned files and selections are sent with every prompt they are in.
+- Selections and explicitly mentioned files go with the prompt they were
+  added to. If a provider supplies a text snapshot with the file's absolute
+  path as its `source`, the snapshot replaces the whole-file attachment,
+  including an explicit `@` mention. The file reference still goes through
+  the prompt guard.
 
 ![Context completion menu with current file, diagnostics, and a selection](https://github.com/user-attachments/assets/1f36af7e-3ddd-4419-999e-0bff4941b3a0)
 

@@ -6,33 +6,24 @@ local state = require('opencode.state')
 local prompt_guard_indicator = require('opencode.ui.prompt_guard_indicator')
 local winbar = require('opencode.ui.winbar')
 
-local function get_current_file_info(ctx)
-  local current_file = ctx.current_file
-  if not current_file then
-    return nil
-  end
-
-  return {
-    name = current_file.name,
-    path = current_file.path,
-  }
-end
-
-local function get_attached_files_count(ctx)
-  local mentioned_files = ctx.mentioned_files
-  return mentioned_files and #mentioned_files or 0
-end
-
 local function has_selection(ctx)
   local selections = ctx.selections
   return selections and #selections > 0
 end
 
-local function create_winbar_segments(plan)
-  local ctx = context.get_context()
+local function create_winbar_segments(ctx, plan, files)
   local segments = {}
 
-  local current_file = get_current_file_info(ctx)
+  local current_file = ctx.current_file
+  local attached_count = 0
+  for _, file in ipairs(files) do
+    if file.explicit and file.attach then
+      attached_count = attached_count + 1
+    end
+    if current_file and file.path == current_file.path and file.covered then
+      current_file = nil
+    end
+  end
   local current_file_has_review_comment = current_file
     and context.is_context_enabled('review_comments')
     and context.has_review_comment_for_file(current_file.path)
@@ -58,7 +49,6 @@ local function create_winbar_segments(plan)
     })
   end
 
-  local attached_count = get_attached_files_count(ctx)
   if context.is_context_enabled('files') and attached_count > 0 then
     table.insert(segments, {
       icon = icons.get('file'),
@@ -131,7 +121,7 @@ end
 
 function M.setup()
   state.store.subscribe(
-    { 'current_context_config', 'current_code_buf', 'is_opencode_focused', 'context_updated_at', 'user_message_count' },
+    { 'current_context_config', 'current_code_buf', 'is_opencode_focused', 'context_updated_at', 'last_sent_context' },
     function()
       M.render()
     end
@@ -154,11 +144,10 @@ function M.render(windows)
     if not state.ui.is_window_in_current_tab(win) then
       return
     end
-    local plan = context.ChatContext.preview_providers()
-    local segments = create_winbar_segments(plan)
-
-    vim.wo[win].winbar =
-      format_winbar_text(segments, context.ChatContext.file_candidates(context.get_context(), nil, plan))
+    local plan, buf = context.ChatContext.preview_providers()
+    local ctx = context.get_context()
+    local files = context.ChatContext.file_candidates(ctx, nil, plan, buf)
+    vim.wo[win].winbar = format_winbar_text(create_winbar_segments(ctx, plan, files), files)
     winbar.update_highlights(win, 'OpencodeContextBar')
   end)
 end

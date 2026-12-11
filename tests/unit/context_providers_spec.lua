@@ -209,6 +209,63 @@ describe('recipe context providers', function()
     assert.is_nil(state.current_context_config)
   end)
 
+  it('shows only whole-file attachments not replaced by a provider snapshot', function()
+    local original = vim.api.nvim_get_current_buf()
+    local win, windows = vim.api.nvim_get_current_win(), state.windows
+    local path = vim.fn.tempname() .. '.lua'
+    local alias = path .. '.link'
+    vim.fn.writefile({ 'source' }, path)
+    assert(vim.uv.fs_symlink(path, alias))
+    local buf = vim.fn.bufadd(path)
+    vim.fn.bufload(buf)
+    vim.api.nvim_set_current_buf(buf)
+    state.ui.set_windows({ input_win = win })
+    state.ui.set_current_code_buf(buf)
+    state.session.set_active({ id = 'covered-files' })
+    state.context.set_current_context_config({ current_file = { enabled = true } })
+    context.load()
+    context.ChatContext.add_file(path)
+    context.ChatContext.add_file(alias)
+    context.add_file(file)
+    local function displayed(count, current)
+      local text = vim.wo[win].winbar
+      local n = tonumber(text:match('%%#OpencodeContextFile#[^%%]*%((%d+)%)')) or 0
+      return n == count and (text:find('%#OpencodeContextCurrentFile#', 1, true) ~= nil) == current
+    end
+    items = { { source = alias, text = 'excerpt' } }
+    opencode.refresh_context()
+    local mixed = vim.wait(500, function()
+      return displayed(1, false)
+    end)
+    local first = message()
+    items[2] = { source = file, text = 'second excerpt' }
+    opencode.refresh_context()
+    local covered = vim.wait(500, function()
+      return displayed(0, false)
+    end)
+    local second = message()
+    items = {}
+    opencode.refresh_context()
+    local uncovered = vim.wait(500, function()
+      return displayed(2, true)
+    end)
+    local third = message()
+    state.ui.set_windows(windows)
+    state.ui.set_current_code_buf(nil)
+    vim.api.nvim_set_current_buf(original)
+    vim.api.nvim_buf_delete(buf, { force = true })
+    vim.fn.delete(alias)
+    vim.fn.delete(path)
+    assert.is_true(mixed)
+    assert.equals(1, #first.files)
+    assert.equals(vim.uri_from_fname(file), first.files[1].server_uri)
+    assert.is_true(covered)
+    assert.same({}, second.files)
+    assert.is_true(uncovered)
+    assert.equals(2, #third.files)
+    assert.equals(vim.uri_from_fname(path), third.files[1].server_uri)
+  end)
+
   it('does not submit a draft containing a denied provider file', function()
     state.session_tabs.ensure_current()
     items = { { source = file, comment = 'inspect' } }

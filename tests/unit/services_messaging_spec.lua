@@ -2078,4 +2078,57 @@ describe('opencode.services.messaging', function()
 
     assert.same(sent_context, state.last_sent_context)
   end)
+
+  it('updates the visible provider preview at admission while completion is still pending', function()
+    connection.protocol = 'v2'
+    local win = vim.api.nvim_get_current_win()
+    local windows = state.windows
+    local tab = session_tabs.create({ id = 'admission-preview' })
+    session_tabs.activate(tab)
+    state.ui.set_windows({ input_win = win })
+    require('opencode.ui.context_bar').setup()
+    require('opencode').register_context_provider({
+      name = 'admission',
+      collect = function()
+        return { { text = 'report' } }
+      end,
+    })
+    local ack, completion = Promise.new(), Promise.new()
+    local requests = {}
+    connection:observe(tab.active_session).submit = function(_, params)
+      requests[#requests + 1] = params
+      return #requests == 1 and ack or successful_submission()
+    end
+    local first = messaging.send_message('first')
+    local function shows(status)
+      return vim.wo[win].winbar:find('admission: admission (' .. status .. ')', 1, true) ~= nil
+    end
+    assert.is_true(vim.wait(500, function()
+      return #requests == 1 and shows('send')
+    end))
+    ack:resolve({ kind = 'accepted', input_id = 'confirmed', completion = completion })
+    local updated = vim.wait(500, function()
+      return shows('unchanged')
+    end)
+    local picker_view
+    for _, item in
+      ipairs(require('opencode.ui.completion.context').get_source().complete({ trigger_char = '#' }):wait())
+    do
+      if item.label == 'admission' then
+        picker_view = item.documentation
+      end
+    end
+    messaging.send_message('second'):wait()
+    local pending = not first:is_resolved()
+    completion:resolve({ kind = 'session_idle' })
+    first:wait()
+    config.context.providers.admission = { enabled = false }
+    session_tabs.reset()
+    state.ui.set_windows(windows)
+    assert.is_true(updated)
+    assert.is_true(pending)
+    assert.matches('unchanged', picker_view)
+    assert.equals('```\nreport\n```', requests[1].context[1].text)
+    assert.same({}, requests[2].context)
+  end)
 end)

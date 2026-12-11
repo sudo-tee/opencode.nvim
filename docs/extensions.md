@@ -84,6 +84,55 @@ the command and returns whether it existed.
 
 See [Worktree sessions](recipes/worktree.md) for a practical command.
 
+## Context providers
+
+A recipe can attach information to a main-chat prompt. For example, this
+recipe includes a release target only in chats opened for a particular project:
+
+```lua
+-- lua/my_recipes/release.lua; load with recipes = { 'my_recipes.release' }
+return {
+  setup = function(opencode)
+    opencode.register_context_provider({
+      name = 'release_target',
+      collect = function(ctx)
+        if ctx.cwd ~= '/work/mobile' then
+          return {}
+        end
+        return { { text = 'Release target: Android 16' } }
+      end,
+    })
+  end,
+}
+```
+
+Registration enables the provider by default. Turn it off in the `#` picker
+or set `context.providers.release_target.enabled = false`. A disabled provider
+is not called. Registering the same name twice is an error.
+
+Preview and submission both call `collect(ctx)` synchronously. `ctx.cwd` is
+the target directory: an existing chat uses its bound directory, while
+`:Opencode run_new` uses the editor directory at invocation. `buf`, `win`,
+and `range` describe the editor input when available. `session_id` is the
+session selected at capture time. It is absent for a new chat and when a
+skill is invoked before the panel restores a session.
+A recipe that needs session-specific data should return `{}` without an ID.
+Return the current list each time. For data that takes time to
+compute, run the work in the recipe, store the result there, then call
+`opencode.refresh_context()` to redraw the visible preview. Sending does not
+wait for the recipe's work to finish.
+
+Use `collect(ctx, opts)` if the provider has settings. `opts` contains just
+that provider's options; a command can override a tab setting or configured
+default. For example, `:Opencode run check #info` sends the prompt `check`
+with `info = true` for the diagnostics provider.
+
+An item with `text` sends that text as a snapshot. Its optional `source` is
+the display name; without one the attachment uses the provider name. To send
+a file instead, return its absolute path in `source` and omit `text`. File
+references go through the prompt guard. Either form accepts a `comment` about
+the text or file; a comment by itself has no target.
+
 ## Completion sources
 
 Recipes can add completion sources without modifying built-in sources or the
@@ -267,21 +316,29 @@ formatter. For complete formatters covering `pty_spawn` and `pty_read`, see the
 
 ## Prompt guard
 
-`prompt_guard(mentioned_files)` must return a boolean. It receives a list of
-mentioned file paths and can also inspect Neovim state:
+`prompt_guard(file_paths)` must return a boolean. In the main chat, the list
+contains explicitly attached files and the current file when `current_file`
+is enabled. The callback receives each distinct path as attached. For example,
+attaching `/tmp/x` on macOS does not change the callback argument to
+`/private/tmp/x`. To match a file under any symlink, resolve both the incoming
+path and the configured path before comparing them.
 
 ```lua
 require('opencode').setup({
-  prompt_guard = function(mentioned_files)
+  prompt_guard = function(file_paths)
     local blocked = vim.fn.expand('~/work/private-project')
     return vim.fn.getcwd() ~= blocked
   end,
 })
 ```
 
-The guard runs before each prompt is sent and when a session opens. `false`
-blocks the action. An error or a non-boolean result also blocks it and reports
-why. The context bar shows when the guard has blocked something.
+Main chat checks the paths captured for the submission, before an excerpt can
+replace its whole-file attachment. V2 skill activation without a prompt checks
+its captured paths before creating a session. The context bar and the
+input-focus check on open use the current chat context.
+Returning `false` denies submission or activation; an error or non-boolean
+return does the same and reports why. Quick chat checks only the target buffer's
+name as Neovim supplies it, or an empty list for an unnamed buffer.
 
 The example only matches that exact directory, not its subdirectories. The
 guard only controls what Neovim sends; it does not limit what the agent can

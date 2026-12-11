@@ -23,6 +23,22 @@ local function successful_submission(message)
   return Promise.new():resolve(result)
 end
 
+local function review_comment(file, session_id, code)
+  return {
+    id = 17,
+    file = file,
+    session_id = session_id,
+    side = 'after',
+    start_line = 1,
+    end_line = 1,
+    anchor_side_line = 1,
+    context_before = {},
+    context_after = {},
+    code = code,
+    comment = 'version-one',
+  }
+end
+
 describe('opencode.services.messaging', function()
   local connection
 
@@ -49,24 +65,618 @@ describe('opencode.services.messaging', function()
     send:revert()
   end)
 
-  it('uses a native attachment for V2 skill selection with user instructions', function()
-    state.session.set_active({ id = 'sess-skill' })
-    connection.protocol = 'v2'
-    connection.operations.list_skills = function()
-      return Promise.new():resolve({ { id = 'native-review', name = 'review', content = 'private instructions' } })
+  describe('submission from the editor', function()
+    local workflow = require('opencode.commands.handlers.workflow').actions
+    local runtime = require('opencode.services.session_runtime')
+    local first, other, saved, code_buf, input_buf, win, open, catalog, user_commands, skill_calls, guard_calls, submissions
+    local previous_guard, previous_windows, previous_config, activations
+    local submitted_context
+    local skills = { { name = 'review-probe', id = 'selected-skill', content = 'private instructions' } }
+
+    local function set_input(lines)
+      vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, lines)
     end
-    local send = stub(messaging, 'send_message').returns(Promise.new():resolve(true))
-    messaging.run_skill('review', 'Review current changes'):wait()
-    assert.stub(send).was_called_with('Review current changes', { skills = { { id = 'native-review' } } })
-    send:revert()
+
+    local function input_lines()
+      return vim.api.nvim_buf_get_lines(input_buf, 0, -1, false)
+    end
+
+    before_each(function()
+      saved, code_buf = context.snapshot(), state.current_code_buf
+      previous_guard, previous_windows, previous_config =
+        config.values.prompt_guard, state.windows, state.current_context_config
+      session_tabs.reset()
+      connection.protocol = 'v2'
+      first = session_tabs.create({ id = 'target-A' })
+      other = session_tabs.create({ id = 'target-B' })
+      session_tabs.activate(first)
+      context.restore(nil)
+      state.context.set_current_context_config({ current_file = { enabled = true } })
+      state.ui.set_current_code_buf(vim.fn.bufadd(vim.fn.getcwd() .. '/Makefile'))
+      vim.fn.bufload(state.current_code_buf)
+      input_buf = vim.api.nvim_create_buf(false, true)
+      win = vim.api.nvim_open_win(
+        input_buf,
+        false,
+        { relative = 'editor', row = 0, col = 0, width = 24, height = 1, style = 'minimal' }
+      )
+      state.ui.set_windows({ input_win = win, input_buf = input_buf })
+      set_input({ '/review-probe inspect' })
+      catalog, skill_calls, guard_calls, submissions, activations = Promise.new(), 0, {}, {}, {}
+      connection.operations.list_skills = function()
+        skill_calls = skill_calls + 1
+        return catalog
+      end
+      config.values.prompt_guard = function(paths)
+        guard_calls[#guard_calls + 1] = paths
+        return true
+      end
+      for _, tab in ipairs({ first, other }) do
+        local obs = connection:observe(tab.active_session)
+        obs.submit = function(receiver, params)
+          submitted_context = params.context
+          submissions[#submissions + 1] =
+            { receiver:read().session.id, params.text, params.files[1] and params.files[1].name }
+          return successful_submission()
+        end
+        obs.activate_skill = function(_, id)
+          activations[#activations + 1] = { obs:read().session.id, id }
+          return Promise.new():resolve(true)
+        end
+      end
+      open = stub(runtime, 'open').returns(Promise.new():resolve('ok'))
+      user_commands = stub(config_file, 'get_user_commands').returns(Promise.new():resolve({}))
+    end)
+    after_each(function()
+      open:revert()
+      user_commands:revert()
+      vim.api.nvim_win_close(win, true)
+      vim.api.nvim_buf_delete(input_buf, { force = true })
+      session_tabs.reset()
+      state.session.set_active(nil)
+      state.ui.set_windows(previous_windows)
+      state.ui.set_current_code_buf(code_buf)
+      state.context.set_current_context_config(previous_config)
+      context.restore(saved)
+      config.values.prompt_guard = previous_guard
+    end)
+
+    it('refreshes the active tab after a skill without changing the submitted file', function()
+      local running = workflow.submit_input_prompt()
+      local path = vim.fn.getcwd() .. '/README.md'
+      state.ui.set_current_code_buf(vim.fn.bufadd(path))
+      catalog:resolve(skills)
+      running:wait()
+      assert.same({ { 'target-A', 'inspect', 'Makefile' } }, submissions)
+      assert.equals(path, context.get_context().current_file.path)
+      assert.equals(path, first.context_data.current_file.path)
+    end)
+
+    for _, case in ipairs({ 'run', 'run_new', 'run_new after switch' }) do
+      it('freezes command editor and binds its request: ' .. case, function()
+        local command = case:match('^%S+')
+        local name = 'command-probe-' .. case
+        local editor_dir, bound_dir = vim.fn.getcwd(), vim.fn.getcwd() .. '/lua'
+        state.session.set_active({ id = 'target-A', location = { directory = bound_dir } })
+        connection:observe(first.active_session):read().session.location = { directory = bound_dir }
+        state.context.set_current_cwd(bound_dir)
+        first.bound_directory, first.session_locked = bound_dir, true
+        local seen = {}
+        require('opencode').register_context_provider({
+          name = name,
+          collect = function(ctx)
+            local basename = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(ctx.buf), ':t')
+            seen[#seen + 1] = { ctx.session_id or 'draft', basename, ctx.cwd }
+            return { { text = 'common content' }, { text = ctx.cwd } }
+          end,
+        })
+        -- Seed the bound session's actual accepted history before starting the command.
+        messaging.send_message('seed'):wait()
+        context.add_file(vim.fn.getcwd() .. '/Makefile')
+        submissions, guard_calls, seen = {}, {}, {}
+        local gate = Promise.new()
+        local server = stub(require('opencode.server_job'), 'ensure_server').returns(gate)
+        local mounting = stub(require('opencode.ui.ui'), 'prepare_windows').returns(false)
+        local mode =
+          stub(require('opencode.services.agent_model'), 'ensure_current_mode').returns(Promise.new():resolve(true))
+        local sync = stub(require('opencode.services.agent_model'), 'sync_from_server')
+        local restore = stub(require('opencode.services.session_tab_persistence'), 'restore')
+        local fresh = connection:observe({ id = 'new-target', location = { directory = editor_dir } })
+        fresh.submit = connection:observe(first.active_session).submit
+        local created_in
+        connection.operations.create_session = function(_, location)
+          created_in = location.directory
+          return Promise.new():resolve({ id = 'new-target', location = location })
+        end
+        local running = require('opencode.commands.handlers.workflow').command_defs[command].execute({ 'inspect' })
+        local at_entry = vim.deepcopy(seen)
+        if case ~= 'run_new' then
+          session_tabs.activate(other)
+        end
+        state.ui.set_current_code_buf(vim.fn.bufadd(vim.fn.getcwd() .. '/README.md'))
+        gate:resolve(connection)
+        local result = running:wait()
+        restore:revert()
+        sync:revert()
+        mode:revert()
+        mounting:revert()
+        server:revert()
+        config.context.providers[name] = { enabled = false }
+        assert.same(
+          { { command == 'run' and 'target-A' or 'draft', 'Makefile', command == 'run' and bound_dir or editor_dir } },
+          at_entry
+        )
+        if case == 'run_new after switch' then
+          assert.is_false(result)
+          assert.same({}, submissions)
+          assert.equals('target-B', state.active_session.id)
+        elseif command == 'run_new' then
+          assert.equals(editor_dir, created_in)
+          assert.same({ { 'new-target', 'inspect', 'Makefile' } }, submissions)
+          assert.same({
+            { text = '```\ncommon content\n```', source = { kind = 'provider', file_name = name } },
+            { text = '```\n' .. editor_dir .. '\n```', source = { kind = 'provider', file_name = name } },
+          }, submitted_context)
+        else
+          assert.same({ { 'target-A', 'inspect', 'Makefile' } }, submissions)
+          assert.same({}, submitted_context)
+        end
+      end)
+    end
+
+    it('denies V2 activation when only the current file trips the context bar guard', function()
+      local path = vim.fn.resolve(vim.fn.getcwd() .. '/Makefile')
+      context.restore({ current_file = { path = path } })
+      config.values.prompt_guard = function(paths)
+        guard_calls[#guard_calls + 1] = paths
+        return not vim.tbl_contains(paths, path)
+      end
+      catalog:resolve(skills)
+      assert.is_false(require('opencode.ui.prompt_guard_indicator').get_status())
+      assert.is_false(messaging.run_skill('review-probe'):wait())
+      assert.same({}, activations)
+      assert.same({ { path }, { path } }, guard_calls)
+    end)
+
+    for _, entry in ipairs({ 'Return', 'workflow' }) do
+      it('keeps ' .. entry .. ' on the original session after a tab switch', function()
+        local opening = Promise.new()
+        open.returns(opening)
+        local running = entry == 'Return' and workflow.submit_input_prompt()
+          or workflow.run_skill('review-probe', 'inspect')
+        session_tabs.activate(other)
+        state.ui.set_current_code_buf(vim.fn.bufadd(vim.fn.getcwd() .. '/README.md'))
+        catalog:resolve(skills)
+        opening:resolve('ok')
+        running:wait()
+        assert.same({ { 'target-A', 'inspect', 'Makefile' } }, submissions)
+        assert.same({ { vim.fn.resolve(vim.fn.getcwd() .. '/Makefile') } }, guard_calls)
+        assert.equals(1, skill_calls)
+        assert.equals(other.id, session_tabs.active_id())
+      end)
+    end
+    it('keeps a denied activation in the original draft without creating a session', function()
+      state.session.set_active(nil)
+      local create = stub(connection.operations, 'create_session')
+      config.values.prompt_guard = function()
+        return false
+      end
+      set_input({ '/review-probe' })
+      local running = workflow.submit_input_prompt()
+      catalog:resolve(skills)
+      assert.is_false(running:wait())
+      assert.stub(create).was_not_called()
+      assert.same({ '/review-probe' }, input_lines())
+    end)
+
+    it('restores slash input when its catalog read fails before dispatch', function()
+      local pending = Promise.new()
+      user_commands.returns(pending)
+      local running = workflow.submit_input_prompt()
+      pending:reject('catalog offline')
+      local ok, err = pcall(running.wait, running)
+      assert.is_false(ok)
+      assert.matches('catalog offline', tostring(err))
+      assert.same({ '/review-probe inspect' }, input_lines())
+      assert.same({}, submissions)
+    end)
+
+    it('restores ordinary input denied by the prompt guard', function()
+      config.values.prompt_guard = function()
+        return false
+      end
+      local lines = { 'check', 'the draft' }
+      set_input(lines)
+      workflow.submit_input_prompt():wait()
+      assert.is_true(vim.wait(1000, function()
+        return vim.deep_equal(input_lines(), lines)
+      end))
+      assert.same(lines, state.input_content)
+      assert.same({}, submissions)
+    end)
+
+    it('leaves the input clear when a submitted skill loses its completion', function()
+      local submitted
+      connection:observe(first.active_session).submit = function(_, params)
+        submitted = params.text
+        return Promise.new():resolve({ kind = 'accepted', completion = Promise.new():reject('admission_unknown') })
+      end
+      local running = workflow.submit_input_prompt()
+      catalog:resolve(skills)
+      running:wait()
+      assert.equals('inspect', submitted)
+      assert.same({ '' }, input_lines())
+    end)
+
+    for _, change in ipairs({ 'none', 'edit', 'park' }) do
+      it('keeps the original slash input on failed draft creation: ' .. change, function()
+        state.session.set_active(nil)
+        connection.operations.create_session = function()
+          return Promise.new():reject('create failed')
+        end
+        local lines = { '/review-probe  inspect', 'this file  ' }
+        set_input(lines)
+        local running = workflow.submit_input_prompt()
+        if change == 'edit' then
+          set_input({ 'next prompt' })
+        elseif change == 'park' then
+          session_tabs.activate(other)
+        end
+        catalog:resolve(skills)
+        assert.is_false(running:wait())
+        if change == 'park' then
+          assert.same(lines, first.input_content)
+          assert.same({}, state.input_content)
+        else
+          assert.same(change == 'edit' and { 'next prompt' } or lines, input_lines())
+        end
+      end)
+    end
+
+    for _, change in ipairs({ 'close', 'rebind' }) do
+      it('does not submit to a target invalidated by ' .. change, function()
+        local notify = stub(require('opencode.log'), 'notify')
+        local running = workflow.submit_input_prompt()
+        if change == 'close' then
+          session_tabs.remove(first)
+        else
+          state.session.set_active({ id = 'replacement' })
+        end
+        catalog:resolve(skills)
+        assert.is_false(running:wait())
+        local warning = notify.calls[#notify.calls]
+        notify:revert()
+        assert.matches('not sent', warning and warning.vals[1] or '')
+        assert.same({ '' }, input_lines())
+        assert.equals(1, skill_calls)
+        assert.same({}, guard_calls)
+        assert.same({}, submissions)
+      end)
+    end
+
+    for _, choices in ipairs({ 'explicit', 'defaults' }) do
+      it('creates a parked slash draft from its ' .. choices .. ' choices and directory', function()
+        local dir = vim.fn.getcwd()
+        state.session.set_active(nil)
+        state.context.set_current_cwd(dir)
+        state.model.clear()
+        state.model.set_mode_model_map({})
+        if choices == 'explicit' then
+          state.model.set_mode('A-agent')
+          state.model.set_model('models/A')
+          state.model.set_variant('high')
+        end
+        local defaults = Promise.new()
+        local directories = {}
+        connection.operations.list_primary_agents = function(_, loc)
+          directories[#directories + 1] = loc.directory
+          return defaults
+        end
+        connection.operations.get_config = function(_, loc)
+          directories[#directories + 1] = loc.directory
+          return Promise.new():resolve({ agent = { ['A-agent'] = { model = 'models/A' } } })
+        end
+        local created, submitted
+        connection.operations.create_session = function(_, loc, _, _, _, selected)
+          created = { loc.directory, selected }
+          return Promise.new():resolve({ id = 'created-for-A', location = loc })
+        end
+        connection:observe({ id = 'created-for-A', location = { directory = dir } }).submit = function(
+          _,
+          request,
+          selected
+        )
+          submitted = { request.text, request.files[1].name, request.skills[1].id, selected }
+          return successful_submission()
+        end
+        local running = workflow.submit_input_prompt()
+        session_tabs.activate(other)
+        state.context.set_current_cwd(vim.fn.fnamemodify(dir, ':h'))
+        state.ui.set_current_code_buf(vim.fn.bufadd(dir .. '/README.md'))
+        state.model.set_mode('B-agent')
+        state.model.set_model('models/B')
+        state.model.set_variant('low')
+        catalog:resolve({ { name = 'review-probe', id = dir .. '/skill' } })
+        defaults:resolve({ 'A-agent' })
+        running:wait()
+        local selection = {
+          mode = 'A-agent',
+          model = 'models/A',
+          variant = choices == 'explicit' and 'high' or state.model.saved_variant('models/A'),
+        }
+        assert.same({ dir, selection }, created)
+        assert.same({ 'inspect', 'Makefile', dir .. '/skill', selection }, submitted)
+        assert.same(choices == 'explicit' and { dir } or { dir, dir }, directories)
+        assert.equals(1, skill_calls)
+        assert.equals('created-for-A', first.active_session.id)
+        assert.same(
+          { 'target-B', 'B-agent', 'models/B', 'low' },
+          { state.active_session.id, state.current_mode, state.current_model, state.current_variant }
+        )
+      end)
+    end
+
+    for _, edit in ipairs({ 'add', 'remove', 'remove after switch' }) do
+      it('uses the final hook arguments for slash skill: ' .. edit, function()
+        local hooks = require('opencode.commands.dispatch')
+        local hook = hooks.register_hook('before', function(ctx)
+          ctx.args[2] = edit == 'add' and 'inspect' or nil
+        end, { command = 'skill' })
+        if edit == 'add' then
+          set_input({ '/review-probe' })
+        end
+        local running = workflow.submit_input_prompt()
+        if edit ~= 'remove' then
+          session_tabs.activate(other)
+          state.ui.set_current_code_buf(vim.fn.bufadd(vim.fn.getcwd() .. '/README.md'))
+        end
+        catalog:resolve({ { name = 'review-probe', id = 'A-only' } })
+        local ok, result = pcall(running.wait, running)
+        hooks.unregister_hook('before', hook)
+        assert.is_true(ok, tostring(result))
+        assert.same(edit == 'add' and { { 'target-A', 'inspect', 'Makefile' } } or {}, submissions)
+        assert.same(edit == 'remove' and { { 'target-A', 'A-only' } } or {}, activations)
+        assert.equals(1, skill_calls)
+      end)
+    end
+    it('dispatches a same-named user command without skill effects', function()
+      local pending = Promise.new()
+      local user_catalog = { ['review-probe'] = { description = 'user command' } }
+      user_commands.returns(pending)
+      local show =
+        stub(require('opencode.commands.handlers.window').actions, 'open_input').returns(Promise.new():resolve(true))
+      local commands = {}
+      connection.operations.send_command = function(_, id, _, params)
+        commands[#commands + 1] = { id, params.command, params.arguments }
+        return Promise.new():resolve(true)
+      end
+      local running = workflow.submit_input_prompt()
+      session_tabs.activate(other)
+      user_commands.returns(Promise.new():resolve(user_catalog))
+      pending:resolve(user_catalog)
+      running:wait()
+      show:revert()
+      assert.same({ { 'target-B', 'review-probe', 'inspect' } }, commands)
+      assert.same({}, submissions)
+      assert.same({}, guard_calls)
+      assert.equals(0, skill_calls)
+    end)
+
+    it('runs local slash handlers without looking up a remote name', function()
+      local registry = require('opencode.services.slash_registry')
+      local received
+      registry.register({
+        name = 'review-probe',
+        fn = function(args)
+          received = args
+        end,
+      })
+      workflow.submit_input_prompt():wait()
+      registry.unregister('review-probe')
+      assert.same({ 'inspect' }, received)
+      assert.stub(user_commands).was_not_called()
+      assert.equals(0, skill_calls)
+      assert.same({}, guard_calls)
+    end)
+
+    for _, change in ipairs({ 'restore', 'external-rebind', 'cross-directory restore' }) do
+      it('distinguishes ' .. change .. ' during panel startup', function()
+        session_tabs.reset()
+        state.session.set_active(nil)
+        state.jobs.set_server(nil)
+        local previous_restore = config.ui.restore_tabs_on_startup
+        local previous_url = config.server.url
+        config.server.url = 'http://test-' .. change:gsub(' ', '-')
+        config.ui.restore_tabs_on_startup = true
+        local persistence = require('opencode.services.session_tab_persistence')
+        local cwd = vim.fn.getcwd()
+        local directory = change == 'cross-directory restore' and cwd .. '/lua' or cwd
+        connection.operations.get_session = function(_, id)
+          return Promise.new():resolve({ id = id, location = { directory = directory } })
+        end
+        local startup = Promise.new()
+        local server = stub(require('opencode.server_job'), 'ensure_server').returns(startup)
+        connection.operations.get_current_project = function()
+          return Promise.new():resolve({ id = 'test-open-target-' .. change })
+        end
+        local load = stub(persistence, 'load').returns({
+          active_index = 1,
+          tabs = {
+            { directory = directory, session_id = 'target-A' },
+          },
+        })
+        local ui = stub(require('opencode.ui.ui'), 'prepare_windows').returns(false)
+        local model = require('opencode.services.agent_model')
+        local mode = stub(model, 'ensure_current_mode').returns(Promise.new():resolve(true))
+        local sync = stub(model, 'sync_from_server')
+        catalog:resolve(skills)
+        local name = 'cold-' .. change
+        require('opencode').register_context_provider({
+          name = name,
+          collect = function(ctx)
+            local file = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(ctx.buf), ':t')
+            return { { text = (ctx.session_id or 'unbound') .. '/' .. file } }
+          end,
+        })
+        local running = workflow.run_skill('review-probe', 'inspect')
+        local temporary = state.active_session_tab
+        if change == 'external-rebind' then
+          state.session.set_active({ id = 'target-B' })
+        end
+        state.ui.set_current_code_buf(vim.fn.bufadd(cwd .. '/README.md'))
+        state.jobs.set_server(connection)
+        startup:resolve(connection)
+        local ok, result = pcall(running.wait, running)
+        sync:revert()
+        mode:revert()
+        ui:revert()
+        load:revert()
+        server:revert()
+        config.ui.restore_tabs_on_startup = previous_restore
+        config.server.url = previous_url
+        config.context.providers[name] = { enabled = false }
+        assert.is_true(ok, tostring(result))
+        if change == 'restore' then
+          assert.is_nil(session_tabs.get(temporary))
+          assert.same({ { 'target-A', 'inspect', 'Makefile' } }, submissions)
+          assert.same(
+            { { text = '```\nunbound/Makefile\n```', source = { kind = 'provider', file_name = name } } },
+            submitted_context
+          )
+          assert.equals(1, skill_calls)
+        else
+          assert.is_false(result)
+          if change == 'external-rebind' then
+            assert.equals('target-B', session_tabs.get(temporary).active_session.id)
+          else
+            assert.equals('target-A', state.active_session.id)
+          end
+          assert.same({}, submissions)
+          assert.equals(0, skill_calls)
+        end
+      end)
+    end
+
+    it('resolves the same locked-session skill via workflow and typed slash', function()
+      local cwd = vim.fn.getcwd()
+      state.session.set_active({ id = 'target-A', location = { directory = cwd } })
+      local obs = state.session.active_observation()
+      obs:read().session.location = { directory = cwd }
+      local ids = {}
+      obs.submit = function(_, params)
+        ids[#ids + 1] = params.skills[1].id
+        return successful_submission()
+      end
+      runtime.set_session_lock(true)
+      runtime.handle_directory_change(vim.fn.fnamemodify(cwd, ':h')):wait()
+      connection.operations.list_skills = function(_, loc)
+        return Promise.new():resolve({ { name = 'review-probe', id = loc.directory .. '/review-probe' } })
+      end
+      workflow.run_skill('review-probe', 'inspect'):wait()
+      workflow.submit_input_prompt():wait()
+      assert.same({ cwd .. '/review-probe', cwd .. '/review-probe' }, ids)
+    end)
+
+    it('does not activate a previous session catalog entry after switching tabs', function()
+      set_input({ '/review-probe' })
+      local running = workflow.submit_input_prompt()
+      session_tabs.activate(other)
+      catalog:resolve({ { name = 'review-probe', id = 'A-only' } })
+      assert.is_false(running:wait())
+      assert.same({}, activations)
+      assert.equals(1, skill_calls)
+    end)
+
+    it('retains edits to the same comment and selection while awaiting the skill catalog', function()
+      local path = vim.fn.getcwd() .. '/Makefile'
+      context.restore({
+        review_comments = { review_comment(path, 'target-A', 'old line') },
+        selections = { { file = { path = path, name = 'Makefile' }, lines = '1-1', content = 'first selection' } },
+      })
+      local submitted
+      connection:observe(first.active_session).submit = function(_, params)
+        submitted = params
+        return Promise.new():reject('lost admission')
+      end
+      local sending = messaging.run_skill('review-probe', '@review-comment-17')
+      context.update_review_comment(17, 'version-two')
+      context.get_context().selections[1].content = 'updated selection'
+      catalog:resolve(skills)
+      sending:wait()
+      assert.equals('version-one', vim.json.decode(submitted.context[1].text).comments[1].comment)
+      assert.equals('version-two', context.get_review_comments()[1].comment)
+      assert.equals('updated selection', context.get_context().selections[1].content)
+    end)
+
+    describe('when the editor changes during submission', function()
+      local cwd, buf, lines, modified, request
+      before_each(function()
+        cwd, buf = vim.fn.getcwd(), state.current_code_buf
+        lines, modified = vim.api.nvim_buf_get_lines(buf, 0, -1, false), vim.bo[buf].modified
+        request = nil
+        connection:observe(first.active_session).submit = function(_, params)
+          request = params
+          return successful_submission()
+        end
+      end)
+      after_each(function()
+        vim.cmd.lcd(cwd)
+        vim.api.nvim_buf_set_lines(buf, 0, 1, false, { lines[1] })
+        vim.bo[buf].modified = modified
+      end)
+
+      local function edit_and_leave_file()
+        vim.api.nvim_buf_set_lines(buf, 0, 1, false, { 'changed while waiting' })
+        state.ui.set_current_code_buf(vim.api.nvim_get_current_buf())
+        vim.cmd.lcd(vim.fn.fnamemodify(cwd, ':h'))
+      end
+
+      it('sends the V2 skill ID, user text and editor contents captured before the catalog wait', function()
+        state.context.set_current_context_config({ buffer = { enabled = true }, current_file = { enabled = true } })
+        local sending = messaging.run_skill('review-probe', 'review this file')
+        assert.equals(1, skill_calls)
+        edit_and_leave_file()
+        catalog:resolve(skills)
+        sending:wait()
+        assert.same({ { vim.fn.resolve(cwd .. '/Makefile') } }, guard_calls)
+        assert.equals('review this file', request.text)
+        assert.equals('Makefile', request.files[1].name)
+        assert.equals(table.concat(lines, '\n'), request.context[1].text)
+        assert.same({ { id = 'selected-skill' } }, request.skills)
+      end)
+
+      it('retains the guarded file label and reviewed text while a diff is outstanding', function()
+        local path = cwd .. '/Makefile'
+        local reviewed = review_comment(path, 'target-A', lines[1])
+        reviewed.from = 'previous'
+        context.restore({ review_comments = { reviewed } })
+        local diff = Promise.new()
+        local lookup = stub(connection.operations, 'diff_session').returns(diff)
+        local sending = messaging.send_message('@review-comment-17')
+        assert.is_true(vim.wait(1000, function()
+          return #lookup.calls > 0
+        end))
+        edit_and_leave_file()
+        diff:resolve({})
+        sending:wait()
+        assert.same({ { vim.fn.resolve(path) } }, guard_calls)
+        assert.same({}, request.files)
+        local comment = vim.json.decode(request.context[1].text)
+        assert.equals('Makefile', comment.file)
+        assert.equals(lines[1], comment.comments[1].code)
+        assert.is_nil(comment.comments[1].current)
+      end)
+    end)
   end)
 
   describe('actions in draft sessions', function()
-    local create
-    local observation
-    local ready
-    local released
-    local tab
+    local create, observation, watching, released, tab
+
+    local function publish_metadata()
+      local notify = watching:wait(1000)
+      observation._state.sync.session.state = 'current'
+      notify(observation)
+    end
 
     before_each(function()
       session_tabs.reset()
@@ -76,12 +686,9 @@ describe('opencode.services.messaging', function()
       observation = connection:observe({ id = 'draft-skill' })
       observation._state.sync.session.state = 'unread'
       released = false
-      ready = nil
+      watching = Promise.new()
       observation.watch = function(_, _, changed)
-        ready = function()
-          observation._state.sync.session.state = 'current'
-          changed(observation)
-        end
+        watching:resolve(changed)
         return function()
           released = true
         end
@@ -110,10 +717,7 @@ describe('opencode.services.messaging', function()
       end
       local running = messaging.run_skill('review')
       assert.is_nil(activated)
-      assert.is_true(vim.wait(1000, function()
-        return ready ~= nil
-      end))
-      ready()
+      publish_metadata()
       assert.is_true(vim.wait(1000, function()
         return activated ~= nil
       end))
@@ -130,24 +734,23 @@ describe('opencode.services.messaging', function()
     for _, protocol in ipairs({ 'v1', 'v2' }) do
       it('sends ' .. protocol .. ' skill instructions after creating the draft session', function()
         connection.protocol = protocol
-        local send = stub(messaging, 'send_message').invokes(function()
+        local submitted
+        observation.submit = function(_, params)
           assert.equals('draft-skill', state.active_session.id)
           assert.is_false(released)
-          return Promise.new():resolve(true)
-        end)
+          submitted = params
+          return successful_submission()
+        end
         local running = messaging.run_skill('review', 'Review current changes')
-        assert.is_true(vim.wait(1000, function()
-          return ready ~= nil
-        end))
-        ready()
-        assert.is_true(running:wait())
+        publish_metadata()
+        assert.equals('reply', running:wait().kind)
         if protocol == 'v2' then
-          assert.stub(send).was_called_with('Review current changes', { skills = { { id = 'native-review' } } })
+          assert.equals('Review current changes', submitted.text)
+          assert.same({ { id = 'native-review' } }, submitted.skills)
         else
-          assert.stub(send).was_called_with('skill instructions\n\nReview current changes', {})
+          assert.equals('skill instructions\n\nReview current changes', submitted.text)
         end
         assert.is_true(released)
-        send:revert()
       end)
     end
 
@@ -163,13 +766,8 @@ describe('opencode.services.messaging', function()
           end
         end
         local running = messaging.run_skill('review')
-        assert.is_true(vim.wait(1000, function()
-          return ready ~= nil
-        end))
-        ready()
-        local ok, err = pcall(function()
-          running:wait()
-        end)
+        publish_metadata()
+        local ok, err = pcall(running.wait, running)
         assert.is_false(ok)
         assert.matches(failure .. ' failed', tostring(err))
         assert.is_true(released)
@@ -187,9 +785,7 @@ describe('opencode.services.messaging', function()
     it('does not activate a skill when its draft tab closes while metadata loads', function()
       local activate = stub(observation, 'activate_skill')
       local running = messaging.run_skill('review')
-      assert.is_true(vim.wait(1000, function()
-        return ready ~= nil
-      end))
+      watching:wait(1000)
       session_tabs.remove(tab)
       assert.is_false(running:wait())
       assert.is_true(released)
@@ -210,10 +806,7 @@ describe('opencode.services.messaging', function()
         return request
       end
       local running = require('opencode.commands.handlers.workflow').actions.run_user_command('review', { 'changes' })
-      assert.is_true(vim.wait(1000, function()
-        return ready ~= nil
-      end))
-      ready()
+      publish_metadata()
       assert.is_true(vim.wait(1000, function()
         return sent ~= nil
       end))
@@ -237,10 +830,7 @@ describe('opencode.services.messaging', function()
         return request
       end
       local running = messaging.send_user_command({ command = 'review', arguments = '' })
-      assert.is_true(vim.wait(1000, function()
-        return ready ~= nil
-      end))
-      ready()
+      publish_metadata()
       assert.is_true(vim.wait(1000, function()
         return optimistic.is_sending(observation)
       end))
@@ -252,9 +842,7 @@ describe('opencode.services.messaging', function()
       observation:read().entries_by_id[prompt.id] = prompt
       assert.same({ prompt }, optimistic.project(observation, { prompt }))
       request:reject('command response lost')
-      local ok, err = pcall(function()
-        running:wait()
-      end)
+      local ok, err = pcall(running.wait, running)
       assert.is_false(ok)
       assert.matches('command response lost', tostring(err))
       assert.is_false(optimistic.is_sending(observation))
@@ -269,10 +857,7 @@ describe('opencode.services.messaging', function()
       end
       local skill = messaging.run_skill('review')
       local prompt = messaging.send_message('hello')
-      assert.is_true(vim.wait(1000, function()
-        return ready ~= nil
-      end))
-      ready()
+      publish_metadata()
       assert.is_true(skill:wait())
       prompt:wait()
       assert.stub(create).was_called(1)
@@ -285,10 +870,13 @@ describe('opencode.services.messaging', function()
     connection.operations.list_skills = function()
       return Promise.new():resolve({ { name = 'review', content = 'skill instructions' } })
     end
-    local send = stub(messaging, 'send_message').returns(Promise.new():resolve(true))
+    local submitted
+    state.session.active_observation().submit = function(_, params)
+      submitted = params
+      return successful_submission()
+    end
     messaging.run_skill('review', 'Review current changes'):wait()
-    assert.stub(send).was_called_with('skill instructions\n\nReview current changes', {})
-    send:revert()
+    assert.equals('skill instructions\n\nReview current changes', submitted.text)
   end)
 
   it('rejects an unknown skill without submitting a prompt', function()
@@ -348,7 +936,8 @@ describe('opencode.services.messaging', function()
     local preparation = Promise.new()
     local admission = Promise.new()
     local completion = Promise.new()
-    local format = stub(context, 'format_message').returns(preparation)
+    local format = stub(config_file, 'get_opencode_config').returns(preparation)
+    state.model.clear_model()
     local bind
     observation.submit = function(_, _, _, on_input_id)
       bind = on_input_id
@@ -359,7 +948,7 @@ describe('opencode.services.messaging', function()
       return optimistic.is_sending(observation)
     end))
     assert.equals('instant feedback', optimistic.project(observation, {})[1].content[1].text)
-    preparation:resolve({ text = 'instant feedback', files = {}, agents = {}, context = {} })
+    preparation:resolve({ model = 'test/model' })
     assert.is_true(vim.wait(1000, function()
       return bind ~= nil
     end))
@@ -469,9 +1058,10 @@ describe('opencode.services.messaging', function()
     state.session.set_active(original_session)
   end)
 
-  it('returns false and keeps the prompt when the draft session cannot be created', function()
+  it('does not copy a programmatic prompt into the input when draft creation fails', function()
     local buf = vim.api.nvim_create_buf(false, true)
     state.ui.set_windows({ input_buf = buf })
+    state.ui.set_input_content({ 'unfinished' })
     state.session.set_active(nil)
     local tab = session_tabs.ensure_current()
 
@@ -479,7 +1069,7 @@ describe('opencode.services.messaging', function()
     local create = stub(session_runtime, 'create_detached_session').returns(Promise.new():reject('create failed'))
     local sent = messaging.send_message('hello world'):wait()
     assert.is_false(sent)
-    assert.same({ 'hello world' }, state.input_content)
+    assert.same({ 'unfinished' }, state.input_content)
     create:revert()
     session_tabs.reset()
   end)
@@ -896,8 +1486,9 @@ describe('opencode.services.messaging', function()
     state.session.active_observation().submit = orig
   end)
 
-  it('keeps an in-flight send bound to its original tab and session', function()
+  it('keeps the original editor contents, tab and session while message defaults load', function()
     local original_context = context.snapshot()
+    local previous_buf, previous_config = state.current_code_buf, state.current_context_config
     session_tabs.reset()
     local first = session_tabs.ensure_current()
     state.session.set_active({ id = 'session-one' })
@@ -905,20 +1496,16 @@ describe('opencode.services.messaging', function()
     state.model.set_mode('mode-one')
     local sent_file = '/tmp/sent-before-switch.png'
     local added_file = '/tmp/added-before-switch.png'
-    context.get_context().mentioned_files = { sent_file }
-    context.get_context().mentioned_subagents = {}
-    context.get_context().selections = {}
-    context.get_context().review_comments = {}
-    context.get_context().current_file = nil
+    context.restore({ mentioned_files = { sent_file } })
+    local buf = vim.fn.bufadd(vim.fn.tempname() .. '.lua')
+    vim.fn.bufload(buf)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'from A' })
+    state.ui.set_current_code_buf(buf)
     local second = session_tabs.create({ id = 'session-two' })
     second.current_mode = 'mode-two'
 
     local config_promise = Promise.new()
-    local config_requested = false
-    local config_stub = stub(config_file, 'get_opencode_config').invokes(function()
-      config_requested = true
-      return config_promise
-    end)
+    local config_stub = stub(config_file, 'get_opencode_config').returns(config_promise)
     local agents_stub =
       stub(config_file, 'get_opencode_agents').returns(Promise.new():resolve({ 'mode-one', 'mode-two' }))
     local sent_session
@@ -930,19 +1517,23 @@ describe('opencode.services.messaging', function()
       return successful_submission({ id = 'message-one', content = {} })
     end
 
-    local send = messaging.send_message('hello world')
+    local send = messaging.send_message('hello world', { context = { buffer = { enabled = true } } })
     assert.is_true(vim.wait(1000, function()
-      return config_requested
+      return #config_stub.calls > 0
     end))
     context.get_context().mentioned_files = { sent_file, added_file }
     session_tabs.set_context(context.snapshot())
     session_tabs.activate(second)
     context.restore(session_tabs.get_context())
+    state.ui.set_current_code_buf(vim.api.nvim_get_current_buf())
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'changed A' })
+    vim.api.nvim_buf_delete(buf, { force = true })
     config_promise:resolve({ model = 'test/model' })
     send:wait()
 
     assert.equals('session-one', sent_session)
     assert.equals('mode-one', sent_params.agent)
+    assert.equals('from A', sent_params.context[1].text)
     assert.equals(vim.uri_from_fname(sent_file), sent_params.files[1].server_uri)
     assert.equals('test/model', first.current_model)
     assert.equals('mode-two', state.current_mode)
@@ -955,7 +1546,59 @@ describe('opencode.services.messaging', function()
     config_stub:revert()
     agents_stub:revert()
     session_tabs.reset()
+    state.ui.set_current_code_buf(previous_buf)
+    state.context.set_current_context_config(previous_config)
     context.restore(original_context)
+  end)
+
+  it('toggles legacy buffer snapshots and omits unchanged content after an accepted send', function()
+    local saved_context, saved_config, saved_buf =
+      context.snapshot(), state.current_context_config, state.current_code_buf
+    local path = vim.fn.tempname() .. '.lua'
+    vim.fn.writefile({ 'first' }, path)
+    local buf = vim.fn.bufadd(path)
+    vim.fn.bufload(buf)
+    state.ui.set_current_code_buf(buf)
+    state.session.set_active({ id = 'buffer-delta' })
+    state.context.set_current_context_config({ buffer = { enabled = false } })
+    context.restore(nil)
+    local sent = {}
+    state.session.active_observation().submit = function(_, params)
+      sent[#sent + 1] = params.context
+      return successful_submission()
+    end
+    assert.is_true(context.toggle_context('buffer'))
+    messaging.send_message('include'):wait()
+    messaging.send_message('unchanged'):wait()
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'edited' })
+    messaging.send_message('changed'):wait()
+    assert.is_false(context.toggle_context('buffer'))
+    messaging.send_message('disabled'):wait()
+    context.restore(saved_context)
+    state.context.set_current_context_config(saved_config)
+    state.ui.set_current_code_buf(saved_buf)
+    vim.api.nvim_buf_delete(buf, { force = true })
+    vim.fn.delete(path)
+    assert.equals('buffer', sent[1][1].source.kind)
+    assert.equals('first', sent[1][1].text)
+    assert.same({}, sent[2])
+    assert.equals('edited', sent[3][1].text)
+    assert.same({}, sent[4])
+  end)
+
+  it('checks child permissions before requesting the diff for an attached comment', function()
+    local original = context.snapshot()
+    connection.protocol = 'v2'
+    connection.session_facts['readonly-review'] = { parentID = 'parent' }
+    state.session.set_active({ id = 'readonly-review', parentID = 'parent' })
+    local comment = review_comment(vim.fn.getcwd() .. '/Makefile', 'readonly-review', '')
+    comment.from = 'turn'
+    context.restore({ review_comments = { comment } })
+    local diff = stub(connection.operations, 'diff_session')
+    local result = messaging.send_message('@review-comment-17'):wait()
+    context.restore(original)
+    assert.is_false(result)
+    assert.stub(diff).was_not_called()
   end)
 
   it('preserves attachments when message preparation fails', function()
@@ -977,6 +1620,59 @@ describe('opencode.services.messaging', function()
     assert.equals('failed', optimistic.project(observation, {})[1].local_status)
     config_stub:revert()
     context.restore(original_context)
+  end)
+
+  it('keeps denied attachments and does not submit the prompt', function()
+    local original = context.snapshot()
+    local previous_guard = config.values.prompt_guard
+    local previous_config = state.current_context_config
+    state.context.set_current_context_config({ current_file = { enabled = true } })
+    state.session.set_active({ id = 'denied-prompt' })
+    context.restore({ mentioned_files = { '/tmp/denied.lua' } })
+    local checks, submissions = {}, 0
+    config.values.prompt_guard = function(paths)
+      checks[#checks + 1] = paths
+      return not vim.tbl_contains(paths, '/tmp/denied.lua')
+    end
+    state.session.active_observation().submit = function()
+      submissions = submissions + 1
+      return successful_submission()
+    end
+    local result = messaging.send_message('inspect', { context = { current_file = { enabled = false } } }):wait()
+    local remaining = context.snapshot().mentioned_files
+    local current_file_enabled = state.current_context_config.current_file.enabled
+    state.context.set_current_context_config(previous_config)
+    config.values.prompt_guard = previous_guard
+    context.restore(original)
+    assert.is_false(result)
+    assert.is_true(current_file_enabled)
+    assert.equals(0, submissions)
+    assert.same({ { '/tmp/denied.lua' } }, checks)
+    assert.same({ '/tmp/denied.lua' }, remaining)
+  end)
+
+  it('keeps attachments added for the next prompt when the admission is lost', function()
+    local original = context.snapshot()
+    state.session.set_active({ id = 'missing-admission' })
+    connection.protocol = 'v2'
+    context.restore({ mentioned_files = { '/tmp/first.lua' } })
+    local admission = Promise.new()
+    local submitted
+    state.session.active_observation().submit = function(_, params)
+      submitted = params
+      return admission
+    end
+    local sending = messaging.send_message('first')
+    assert.is_true(vim.wait(1000, function()
+      return submitted ~= nil
+    end))
+    context.ChatContext.add_file('/tmp/next.lua')
+    admission:reject('connection lost')
+    sending:wait()
+    local remaining = context.snapshot().mentioned_files
+    context.restore(original)
+    assert.equals(vim.uri_from_fname('/tmp/first.lua'), submitted.files[1].server_uri)
+    assert.same({ '/tmp/next.lua' }, remaining)
   end)
 
   it('decrements user_message_count on error', function()

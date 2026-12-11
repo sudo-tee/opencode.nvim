@@ -81,17 +81,10 @@ describe('quick chat', function()
         end
         return Promise.new():resolve({
           session = { id = 'quick-session', location = { directory = '/workspace' } },
+          selection = { mode = 'build', model = 'provider/build' },
           connection = connection,
           observation = observation,
         })
-      end,
-    }
-    package.loaded['opencode.services.agent_model'] = {
-      initialize_current_model = function()
-        return Promise.new():resolve(nil)
-      end,
-      ensure_current_mode = function()
-        return Promise.new():resolve(false)
       end,
     }
     package.loaded['opencode.quick_chat.spinner'] = options.spinner
@@ -110,7 +103,6 @@ describe('quick chat', function()
       context = package.loaded['opencode.context'],
       util = package.loaded['opencode.util'],
       runtime = package.loaded['opencode.services.session_runtime'],
-      agent_model = package.loaded['opencode.services.agent_model'],
       spinner = package.loaded['opencode.quick_chat.spinner'],
       quick_chat = package.loaded['opencode.quick_chat'],
       server = state.opencode_server,
@@ -134,7 +126,6 @@ describe('quick chat', function()
     package.loaded['opencode.context'] = originals.context
     package.loaded['opencode.util'] = originals.util
     package.loaded['opencode.services.session_runtime'] = originals.runtime
-    package.loaded['opencode.services.agent_model'] = originals.agent_model
     package.loaded['opencode.quick_chat.spinner'] = originals.spinner
     package.loaded['opencode.quick_chat'] = originals.quick_chat
     if vim.api.nvim_buf_is_valid(bufnr) then

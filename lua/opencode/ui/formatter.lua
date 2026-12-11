@@ -986,6 +986,16 @@ end
 ---@param part table
 ---@param context? FormatterContext
 local function format_editor_context(output, part, context)
+  local source = part.source
+  if source and (source.kind == 'provider' or source.kind == 'attachment') then
+    local label = source.file_name or source.kind
+    local line = output:add_line(label)
+    if util.is_absolute_path(label) and vim.fn.filereadable(label) == 1 then
+      output:add_target({ kind = 'file', path = label, range = { line = line, start_col = 0, end_col = #label } })
+    end
+    output:add_lines(vim.split(part.text, '\n', { plain = true }))
+    return
+  end
   M._format_selection_context(output, part, context)
   M._format_review_comment_context(output, part)
   M._format_cursor_data_context(output, part)

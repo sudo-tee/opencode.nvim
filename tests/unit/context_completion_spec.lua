@@ -41,11 +41,13 @@ describe('context completion', function()
     }
 
     mock_context = {
+      ChatContext = {
+        preview_providers = function()
+          return { groups = {} }
+        end,
+      },
       is_context_enabled = function()
         return true
-      end,
-      delta_context = function()
-        return {}
       end,
       add_file = function() end,
       add_subagent = function() end,
@@ -473,56 +475,6 @@ describe('context completion', function()
   end)
 
   describe('formatting functions', function()
-    it('should format diagnostics correctly', function()
-      mock_context.is_context_enabled = function(type)
-        if type == 'diagnostics' then
-          return true
-        end
-        return mock_config.context[type] and mock_config.context[type].enabled or false
-      end
-
-      local source = require('opencode.ui.completion.context').get_source()
-
-      local completion_context = {
-        trigger_char = '#',
-        input = '',
-      }
-
-      local promise = source.complete(completion_context)
-      local items = promise:wait()
-      local diagnostics_item = find_item_by_label(items, 'Diagnostics')
-
-      assert.is_not_nil(diagnostics_item)
-      assert.is_string(diagnostics_item.documentation)
-      assert.is_true(diagnostics_item.documentation:find('Error') ~= nil)
-      assert.is_true(diagnostics_item.documentation:find('Warning') ~= nil)
-    end)
-
-    it('should format cursor data correctly', function()
-      mock_context.is_context_enabled = function(type)
-        if type == 'cursor_data' then
-          return true
-        end
-        return mock_config.context[type] and mock_config.context[type].enabled or false
-      end
-
-      local source = require('opencode.ui.completion.context').get_source()
-
-      local completion_context = {
-        trigger_char = '#',
-        input = '',
-      }
-
-      local promise = source.complete(completion_context)
-      local items = promise:wait()
-      local cursor_item = find_item_by_label(items, 'Cursor Data')
-
-      assert.is_not_nil(cursor_item)
-      assert.is_string(cursor_item.documentation)
-      assert.is_true(cursor_item.documentation:find('Line: 42') ~= nil)
-      assert.is_true(cursor_item.documentation:find('local test = "hello"') ~= nil)
-    end)
-
     it('should format selection correctly', function()
       local completion_context = {
         trigger_char = '#',
@@ -542,7 +494,7 @@ describe('context completion', function()
 
   describe('edge cases', function()
     it('should handle empty context gracefully', function()
-      mock_context.delta_context = function()
+      mock_context.get_context = function()
         return {
           current_file = nil,
           mentioned_files = {},

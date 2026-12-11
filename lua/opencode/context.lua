@@ -14,10 +14,7 @@ local toggleable_context_keys = {
   current_file = true,
   selection = true,
   review_comments = true,
-  diagnostics = true,
-  cursor_data = true,
   buffer = true,
-  git_diff = true,
 }
 
 ---@param context_key OpencodeToggleableContextKey
@@ -37,6 +34,23 @@ function M.get_context()
   return ChatContext.context
 end
 
+---Submissions pass their frozen candidates; panel checks use the displayed context.
+---@param candidates? {path:string}[]
+---@return boolean allowed
+---@return string? reason
+function M.check_prompt_guard(candidates)
+  if not config.prompt_guard then
+    return true
+  end
+  local files = candidates or ChatContext.file_candidates(M.get_context(), nil, ChatContext.preview_providers())
+  return util.check_prompt_allowed(
+    config.prompt_guard,
+    vim.tbl_map(function(file)
+      return file.path
+    end, files)
+  )
+end
+
 ---@return OpencodeContext
 function M.snapshot()
   return vim.deepcopy(ChatContext.context)
@@ -50,8 +64,6 @@ function M.restore(snapshot)
     review_comments = {},
     mentioned_subagents = {},
     current_file = nil,
-    cursor_data = nil,
-    linter_errors = nil,
   })
   state.context.set_context_updated_at(vim.uv.now())
 end
@@ -113,16 +125,8 @@ function M.toggle_context(context_key)
   return M.set_context(context_key, enabled)
 end
 
-function M.get_diagnostics(buf, context_config, range)
-  return BaseContext.get_diagnostics(buf, context_config, range)
-end
-
 function M.get_current_file(buf, context_config)
   return BaseContext.get_current_file(buf, context_config)
-end
-
-function M.get_current_cursor_data(buf, win, context_config)
-  return BaseContext.get_current_cursor_data(buf, win, context_config)
 end
 
 function M.get_current_selection(context_config)
@@ -287,15 +291,6 @@ function M.load()
   ChatContext.load()
 end
 
--- Context creation with delta logic (delegates to ChatContext)
----@param payloads OpencodeAutomaticContextPayload[]
----@param previous_context? OpencodeContext
----@param submission_context? OpencodeContext
----@return table[]
-function M.delta_context(payloads, previous_context, submission_context)
-  return ChatContext.delta_context(payloads, previous_context, submission_context)
-end
-
 ---@param prompt string
 ---@param opts? OpencodeContextConfig|nil
 ---@param tracking? { previous_context?: OpencodeContext, submission_context?: OpencodeContext }
@@ -422,7 +417,7 @@ function M.setup()
     callback = function(args)
       local buf = args.buf
       local curr_buf = state.current_code_buf or vim.api.nvim_get_current_buf()
-      if buf == curr_buf and util.is_buf_a_file(buf) and M.is_context_enabled('diagnostics') then
+      if buf == curr_buf and util.is_buf_a_file(buf) then
         debounced_load()
       end
     end,

@@ -23,6 +23,7 @@ local open_generation = 0
 ---@field observation OpencodeObservation
 ---@field connection OpencodeServer
 ---@field release fun() Idempotent; call after the operation completes, including failures.
+---@field selection? OpencodeSessionSelection Choices used to materialize this draft
 
 ---@class OpencodeDraftCreation
 ---@field result Promise<OpencodeDetachedSession|nil>
@@ -360,9 +361,9 @@ M.open_if_closed = Promise.async(function(opts)
   end
 end)
 
-M.is_prompting_allowed = function()
-  local mentioned_files = context.get_context().mentioned_files or {}
-  local allowed, err_msg = util.check_prompt_allowed(config.prompt_guard, mentioned_files)
+---@param candidates? {path:string}[]
+M.is_prompting_allowed = function(candidates)
+  local allowed, err_msg = context.check_prompt_guard(candidates)
   if not allowed then
     vim.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
   end
@@ -407,7 +408,7 @@ end
 local function prepare_group_switch(replacing_draft)
   group_panel_visible = group_panel_visible or state.ui.is_visible()
   state.ui.set_opening(false)
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
   if state.ui.is_visible() then
     ui.prepare_session_tab_switch()
     ui.hide_visible_windows(state.windows, true)
@@ -418,8 +419,16 @@ local function prepare_group_switch(replacing_draft)
   session_tabs.sync()
 end
 
+---@class OpencodeSubmissionTarget
+---@field tab_id? string
+---@field session? OpencodeSession
+---@field connection? OpencodeServer
+---@field location OpencodeLocation
+
 ---@param opts? OpenOpts
-M.open = Promise.async(function(opts)
+---@param invocation_location? OpencodeLocation
+---@return OpencodeSubmissionTarget?
+local function open(opts, invocation_location)
   opts = opts or { focus = 'input', new_session = false }
   open_generation = open_generation + 1
   local request = open_generation
@@ -428,8 +437,9 @@ M.open = Promise.async(function(opts)
   local tabs_initialized = not config.ui.restore_tabs_on_startup or tab_persistence.is_initialized()
   local draft_tab_id = tabs_initialized and existing_tab and not state.active_session and existing_tab.id
 
-  session_tabs.ensure_current()
-  session_tabs.set_context(context.snapshot())
+  local initial = session_tabs.ensure_current()
+  local selected_id, selected_session = initial.id, initial.active_session
+  session_tabs.set_context(context.get_context())
 
   state.ui.set_opening(true)
 
@@ -442,7 +452,7 @@ M.open = Promise.async(function(opts)
     if not ui.is_opencode_focused() then
       context.load()
     end
-    if open_action ~= 'reuse_visible' then
+    if open_action ~= 'reuse_visible' and opts.focus ~= 'output' then
       M.is_prompting_allowed()
     end
     created_windows = ui.prepare_windows(open_action, opts)
@@ -462,7 +472,10 @@ M.open = Promise.async(function(opts)
       prepare_windows(opts.open_action or state.ui.resolve_open_windows_action())
     end
     if restoring then
-      restoring:await()
+      local restored = restoring:await()
+      if restored and restored.replaced == selected_id then
+        selected_id, selected_session = restored.tab_id, restored.session
+      end
     end
     if request ~= open_generation then
       return nil
@@ -490,19 +503,30 @@ M.open = Promise.async(function(opts)
   end
   if not server_ok then
     state.ui.set_opening(false)
-    return Promise.new():reject(server)
+    error(server, 0)
   end
 
   if not server then
     state.ui.set_opening(false)
-    return Promise.new():reject('Server failed to start')
+    error('Server failed to start', 0)
   end
 
+  if
+    opts.new_session
+    and (
+      session_tabs.active_id() ~= selected_id
+      or (state.active_session and state.active_session.id) ~= (selected_session and selected_session.id)
+    )
+  then
+    state.ui.set_opening(false)
+    return nil
+  end
   M.check_cwd()
 
   local ok, err = pcall(function()
     if opts.new_session then
       state.session.clear_active()
+      selected_session = nil
       agent_model.ensure_current_mode():await()
     else
       agent_model.ensure_current_mode():await()
@@ -514,8 +538,9 @@ M.open = Promise.async(function(opts)
         end)
         if not resumed then
           log.warn('Failed to resume the most recent session: ' .. tostring(recent))
-        elseif recent then
+        elseif recent and session_tabs.active_id() == selected_id and not state.active_session then
           state.session.set_active(recent)
+          selected_session = recent
         end
         -- No server session here: the first prompt creates one (messaging.send_message).
       elseif not state.display_route and created_windows and ui.is_output_empty() then
@@ -526,13 +551,14 @@ M.open = Promise.async(function(opts)
     state.ui.set_panel_focused(ui.is_opencode_focused())
   end)
 
-  if request == open_generation then
-    state.ui.set_opening(false)
+  if request ~= open_generation then
+    return nil
   end
+  state.ui.set_opening(false)
 
   if not ok then
     vim.notify('Error opening panel: ' .. tostring(err), vim.log.levels.ERROR)
-    return Promise.new():reject(err)
+    error(err, 0)
   end
 
   -- Re-sync model/variant from the server: switch events only carry increments,
@@ -540,8 +566,22 @@ M.open = Promise.async(function(opts)
   -- converges only through this GET on open.
   agent_model.sync_from_server()
 
-  return Promise.new():resolve('ok')
+  return {
+    tab_id = selected_id,
+    session = selected_session,
+    connection = server,
+    location = (selected_session and selected_session.location) or invocation_location or { directory = editor_cwd },
+  }
+end
+
+M.open = Promise.async(function(opts)
+  if open(opts) then
+    return 'ok'
+  end
 end)
+
+---The binding established by this open, never one imposed by a concurrent action.
+M.open_target = Promise.async(open)
 
 ---@param selected? OpencodeSessionSelection
 local create_session = Promise.async(function(connection, location, title_or_opts, selected)
@@ -565,27 +605,55 @@ local create_session = Promise.async(function(connection, location, title_or_opt
   end
 end)
 
+---Apply resolved choices only if the initiating tab still has the selection we read.
+local function current_creation()
+  local tab_id, session = state.active_session_tab, state.active_session
+  local location, choices = current_location(), agent_model.capture_selection(state)
+  local connection = server_job.ensure_server():await()
+  local selected = agent_model.resolve_session_selection(connection, location, choices):await()
+  if
+    tab_id == state.active_session_tab
+    and session == state.active_session
+    and choices.mode == state.current_mode
+    and choices.model == state.current_model
+    and choices.variant == state.current_variant
+  then
+    agent_model.apply_message_update(tab_id, selected)
+  end
+  return connection, location, selected
+end
+
 ---@param title_or_opts? string|boolean|table
 ---@return Promise<OpencodeSession|nil>
 M.create_new_session = Promise.async(function(title_or_opts)
-  local connection = server_job.ensure_server():await()
-  local selected = agent_model.resolve_session_selection():await()
-  return create_session(connection, current_location(), title_or_opts, selected):await()
+  local connection, location, selected = current_creation()
+  return create_session(connection, location, title_or_opts, selected):await()
 end)
 
 ---@class OpencodeDetachedSession
 ---@field session OpencodeSession
 ---@field connection OpencodeServer
 ---@field observation OpencodeObservation
+---@field selection OpencodeSessionSelection
+
+---@class OpencodeDraftRequest
+---@field connection OpencodeV1Connection|OpencodeV2Connection
+---@field location OpencodeLocation
+---@field choices OpencodeCreationChoices
 
 ---Create and observe a session without activating it or opening the panel.
 ---Rejects on startup or observation failure, or when creation returns no session.
 ---@param title_or_opts? string|boolean|table
+---@param draft? OpencodeDraftRequest
 ---@return Promise<OpencodeDetachedSession>
-M.create_detached_session = Promise.async(function(title_or_opts)
-  local connection = server_job.ensure_server():await()
-  local selected = agent_model.resolve_session_selection():await()
-  local location = current_location()
+M.create_detached_session = Promise.async(function(title_or_opts, draft)
+  local connection, location, selected
+  if draft then
+    connection, location = draft.connection, draft.location
+    selected = agent_model.resolve_session_selection(connection, location, draft.choices):await()
+  else
+    connection, location, selected = current_creation()
+  end
   local session = create_session(connection, location, title_or_opts, selected):await()
   if not session then
     error('Failed to create detached session')
@@ -605,7 +673,7 @@ M.create_detached_session = Promise.async(function(title_or_opts)
     end
     error(observation, 0)
   end
-  return { session = session, connection = connection, observation = observation }
+  return { session = session, connection = connection, observation = observation, selection = selected }
 end)
 
 ---@param entry OpencodeDraftCreation
@@ -629,10 +697,11 @@ end
 
 ---@param tab_id string
 ---@param entry OpencodeDraftCreation
----@param connection OpencodeServer
-local materialize_draft = Promise.async(function(tab_id, entry, connection)
+---@param draft OpencodeDraftRequest
+local materialize_draft = Promise.async(function(tab_id, entry, draft)
+  local connection = draft.connection
   local created, detached = pcall(function()
-    return M.create_detached_session():await()
+    return M.create_detached_session(nil, draft):await()
   end)
   if not created then
     log.warn('draft session creation failed: %s', tostring(detached))
@@ -668,17 +737,36 @@ local materialize_draft = Promise.async(function(tab_id, entry, connection)
   return detached
 end)
 
+---@param connection OpencodeServer
+---@param session OpencodeSession
+---@return OpencodeSessionLease
+function M.retain_session(connection, session)
+  local observation = connection:observe(session)
+  local unsubscribe = observation:watch({ 'session' }, function() end)
+  return {
+    session = session,
+    connection = connection,
+    observation = observation,
+    release = function()
+      if unsubscribe then
+        unsubscribe()
+        unsubscribe = nil
+      end
+    end,
+  }
+end
+
 ---Explicitly materialize a draft; observation getters remain side-effect free.
 ---Concurrent callers share creation and hold independent leases on its metadata subscription.
 ---Returns nil on creation/metadata failure, missing draft, or cancellation (including tab close).
 ---Rejects on unexpected observation/runtime failure.
 ---Existing sessions are returned as-is; callers retain their operation-specific readiness checks.
 ---tab_id defaults to the active tab; a supplied tab never follows tab switches.
----@type fun(tab_id?: string): Promise<OpencodeSessionLease|nil>
+---@type fun(tab_id?: string, draft?: OpencodeDraftRequest): Promise<OpencodeSessionLease|nil>
 M.ensure_session = Promise.async(
   ---@param tab_id? string
   ---@return OpencodeSessionLease|nil
-  function(tab_id)
+  function(tab_id, draft)
     tab_id = tab_id or state.active_session_tab
     local connection = state.opencode_server
     if not connection or not connection:is_ready() then
@@ -690,20 +778,7 @@ M.ensure_session = Promise.async(
     end
     local session = runtime and runtime.active_session or (not tab_id and state.active_session)
     if session then
-      local observation = connection:observe(session)
-      local unsubscribe = observation:watch({ 'session' }, function() end)
-      local released = false
-      return {
-        session = session,
-        connection = connection,
-        observation = observation,
-        release = function()
-          if not released then
-            released = true
-            unsubscribe()
-          end
-        end,
-      }
+      return M.retain_session(connection, session)
     end
     if not runtime then
       return nil
@@ -727,7 +802,12 @@ M.ensure_session = Promise.async(
       end
       draft_creations[tab_id] = creation
       runtime._draft_release = creation.cancel
-      materialize_draft(tab_id, creation, connection)
+      local owner = tab_id == session_tabs.active_id() and state or runtime
+      materialize_draft(tab_id, creation, draft or {
+          connection = connection,
+          location = { directory = owner.current_cwd or vim.fn.getcwd() },
+          choices = agent_model.capture_selection(owner),
+        })
         :and_then(function(detached)
           draft_creations[tab_id] = nil
           local owner = session_tabs.get(tab_id)
@@ -758,6 +838,7 @@ M.ensure_session = Promise.async(
     return {
       session = detached.session,
       observation = detached.observation,
+      selection = detached.selection,
       connection = connection,
       release = function()
         if released then
@@ -904,7 +985,7 @@ M.open_session_in_tab = Promise.async(function(selected_session, directory)
     end
   end
 
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
   if state.ui.is_visible() then
     ui.prepare_session_tab_switch()
     ui.hide_visible_windows(state.windows, true)
@@ -1043,7 +1124,7 @@ M.switch_session_tab = Promise.async(function(tab_id)
     return runtime.active_session
   end
 
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
   if state.ui.is_visible() then
     ui.prepare_session_tab_switch()
     ui.hide_visible_windows(state.windows, true)
@@ -1131,7 +1212,7 @@ function M.close_session_tab(tab_id)
 
   local tabs = session_tabs.list()
   if #tabs == 1 then
-    session_tabs.set_context(context.snapshot())
+    session_tabs.set_context(context.get_context())
     ui.teardown_visible_windows(state.windows)
     session_tabs.remove(runtime)
     state.session.clear_active()
@@ -1146,7 +1227,7 @@ function M.close_session_tab(tab_id)
     end
   end
 
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
   if state.ui.is_visible() then
     ui.prepare_session_tab_switch()
     ui.hide_visible_windows(state.windows, true)

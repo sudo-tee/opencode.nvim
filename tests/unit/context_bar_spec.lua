@@ -2,7 +2,6 @@ local context_bar = require('opencode.ui.context_bar')
 local context = require('opencode.context')
 local state = require('opencode.state')
 local icons = require('opencode.ui.icons')
-local config = require('opencode.config')
 local assert = require('luassert')
 
 describe('opencode.ui.context_bar', function()
@@ -13,6 +12,7 @@ describe('opencode.ui.context_bar', function()
   local original_subscribe
   local original_schedule
   local original_api_win_is_valid
+  local original_api_win_get_tabpage
   local original_api_get_option_value
   local original_api_set_option_value
   local original_vim_tbl_contains
@@ -40,6 +40,7 @@ describe('opencode.ui.context_bar', function()
     original_subscribe = state.store.subscribe
     original_schedule = vim.schedule
     original_api_win_is_valid = vim.api.nvim_win_is_valid
+    original_api_win_get_tabpage = vim.api.nvim_win_get_tabpage
     original_api_get_option_value = vim.api.nvim_get_option_value
     original_api_set_option_value = vim.api.nvim_set_option_value
     original_vim_tbl_contains = vim.tbl_contains
@@ -91,6 +92,9 @@ describe('opencode.ui.context_bar', function()
     vim.api.nvim_win_is_valid = function(_)
       return true
     end
+    vim.api.nvim_win_get_tabpage = function()
+      return vim.api.nvim_get_current_tabpage()
+    end
 
     vim.api.nvim_get_option_value = function(_, _)
       return 'StatusLine:MyStatusLine'
@@ -123,6 +127,7 @@ describe('opencode.ui.context_bar', function()
     state.store.subscribe = original_subscribe
     vim.schedule = original_schedule
     vim.api.nvim_win_is_valid = original_api_win_is_valid
+    vim.api.nvim_win_get_tabpage = original_api_win_get_tabpage
     vim.api.nvim_get_option_value = original_api_get_option_value
     vim.api.nvim_set_option_value = original_api_set_option_value
     vim.tbl_contains = original_vim_tbl_contains
@@ -202,7 +207,6 @@ describe('opencode.ui.context_bar', function()
       mock_context.mentioned_files = { '/file1.lua', '/file2.lua' }
       mock_context.mentioned_subagents = { 'agent1' }
       mock_context.selections = { { text = 'code' } }
-      mock_context.cursor_data = { line = 10, col = 5 }
 
       local mock_input_win = 2003
       local winbar_capture = create_mock_window(mock_input_win)
@@ -214,53 +218,6 @@ describe('opencode.ui.context_bar', function()
       assert.is_not_nil(winbar_capture.value:find(icons.get('attached_file') .. 'main%.lua'))
       assert.is_not_nil(winbar_capture.value:find(icons.get('file') .. '%(2%)'))
       assert.is_not_nil(winbar_capture.value:find(icons.get('agent') .. '%(1%)'))
-      assert.is_not_nil(winbar_capture.value:find('L:10')) -- Cursor data
-    end)
-
-    it('renders winbar with all diagnostics', function()
-      local original_only_closest = config.context.diagnostics.only_closest
-      config.context.diagnostics.only_closest = false
-      mock_context.linter_errors = {
-        { severity = 1 }, -- ERROR
-        { severity = 1 }, -- ERROR
-        { severity = 2 }, -- WARN
-        { severity = 3 }, -- INFO
-      }
-
-      local mock_input_win = 2004
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_not_nil(winbar_capture.value:find(icons.get('error') .. '%(2%)')) -- 2 errors
-      assert.is_not_nil(winbar_capture.value:find(icons.get('warning') .. '%(1%)')) -- Warning icon
-      assert.is_not_nil(winbar_capture.value:find(icons.get('info') .. '%(1%)')) -- Info icon
-      config.context.diagnostics.only_closest = original_only_closest
-    end)
-
-    it('renders winbar with filtered diagnostics', function()
-      local original_only_closest = config.context.diagnostics.only_closest
-      config.context.diagnostics.only_closest = true
-      mock_context.linter_errors = {
-        { severity = 1 }, -- ERROR
-        { severity = 1 }, -- ERROR
-        { severity = 2 }, -- WARN
-        { severity = 3 }, -- INFO
-      }
-
-      local mock_input_win = 2004
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_not_nil(winbar_capture.value:find(icons.get('error') .. '%(2' .. icons.get('filter') .. '%)')) -- 2 errors
-      assert.is_not_nil(winbar_capture.value:find(icons.get('warning') .. '%(1' .. icons.get('filter') .. '%)')) -- Warning icon
-      assert.is_not_nil(winbar_capture.value:find(icons.get('info') .. '%(1' .. icons.get('filter') .. '%)')) -- Info icon
-      config.context.diagnostics.only_closest = original_only_closest
     end)
 
     it('respects context enabled settings', function()

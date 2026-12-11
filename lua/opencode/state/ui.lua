@@ -156,6 +156,7 @@ end
 
 ---@param win_id integer|nil
 ---@return boolean
+---@return_cast win_id integer
 function M.is_window_in_current_tab(win_id)
   if not win_id or not vim.api.nvim_win_is_valid(win_id) then
     return false

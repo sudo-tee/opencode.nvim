@@ -36,34 +36,42 @@ local function join_args(args)
 end
 
 ---@param prompt string
----@param opts SendMessageOpts
-local function run_with_opts(prompt, opts)
-  return session_runtime.open(opts):and_then(function()
-    return require('opencode.services.messaging').send_message(prompt, opts)
-  end)
-end
-
----@param prompt string
 ---@param opts? SendMessageOpts
 function M.actions.run(prompt, opts)
   opts = vim.tbl_deep_extend('force', { new_session = false, focus = 'output' }, opts or {})
-  return run_with_opts(prompt, opts)
+  return require('opencode.services.messaging').send_message(prompt, opts)
 end
 
 ---@param prompt string
 ---@param opts? SendMessageOpts
 function M.actions.run_new_session(prompt, opts)
   opts = vim.tbl_deep_extend('force', { new_session = true, focus = 'output' }, opts or {})
-  return run_with_opts(prompt, opts)
+  return require('opencode.services.messaging').send_message(prompt, opts)
 end
 
----@param name string
+---@param skill string|table
 ---@param prompt? string
-function M.actions.run_skill(name, prompt)
-  return session_runtime.open({ new_session = false, focus = 'output' }):and_then(function()
-    return require('opencode.services.messaging').run_skill(name, prompt)
-  end)
-end
+M.actions.run_skill = Promise.async(function(skill, prompt, invocation)
+  local messaging = require('opencode.services.messaging')
+  invocation = invocation or messaging.capture_submission()
+  local target = invocation.target
+  local opened
+  if not target.tab_id and not target.session then
+    opened = session_runtime.open_target({ new_session = false, focus = 'output' }, target.location):await()
+    if not opened then
+      return false
+    end
+    if type(skill) == 'table' then
+      skill = skill.name
+    end
+  elseif
+    target.tab_id == state.active_session_tab
+    and (target.session and target.session.id) == (state.active_session and state.active_session.id)
+  then
+    session_runtime.open({ new_session = false, focus = 'output' }):await()
+  end
+  return messaging.run_skill(skill, prompt, invocation, opened):await()
+end)
 
 ---@param debug_action string
 local function run_debug_action(debug_action)
@@ -321,9 +329,16 @@ M.actions.submit_input_prompt = Promise.async(function()
     ui.render_output()
   end
 
-  local input_content = input_window.take_input()
+  local input_content, restore_unsent = input_window.take_input()
   if not input_content or input_content == '' then
     return
+  end
+  ---@cast restore_unsent fun()
+  local function on_result(result)
+    if result == false then
+      restore_unsent()
+    end
+    return result
   end
 
   if input_content:match('^!') then
@@ -333,14 +348,25 @@ M.actions.submit_input_prompt = Promise.async(function()
 
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
   if input_content:match('^' .. key) then
-    local command, args = require('opencode.commands.slash').resolve_input(input_content)
+    local resolved, command, args = pcall(
+      require('opencode.commands.slash').resolve_input,
+      input_content,
+      function(skill, prompt, invocation)
+        return M.actions.run_skill(skill, prompt, invocation):and_then(on_result)
+      end
+    )
+    if not resolved then
+      -- Resolution failed before any command could submit the input.
+      restore_unsent()
+      error(command, 0)
+    end
     if command then
-      command.fn(args)
+      return command.fn(args)
     end
     return
   end
 
-  require('opencode.services.messaging').send_message(input_content):catch(function(err)
+  require('opencode.services.messaging').send_message(input_content):and_then(on_result):catch(function(err)
     require('opencode.log').notify('Error sending message: ' .. vim.inspect(err), vim.log.levels.ERROR)
   end)
   if config.ui.input.auto_hide and not input_window.is_hidden() then

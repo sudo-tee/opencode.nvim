@@ -129,6 +129,91 @@ describe('opencode.services.session_runtime', function()
   end)
 
   describe('create_new_session defaults', function()
+    for _, override in ipairs({ false, true }) do
+      it(
+        'validates a restored child agent before creating an independent root, model override: ' .. tostring(override),
+        function()
+          local connection = state.opencode_server
+          connection.protocol = 'v2'
+          local directory = vim.fn.getcwd()
+          state.context.set_current_cwd(directory)
+          connection.session_facts.child = { parentID = 'parent' }
+          state.session.set_active({ id = 'child', location = { directory = directory } })
+          local observed = state.session.active_observation():read()
+          observed.entry_order = { 'old-reply' }
+          observed.entries_by_id['old-reply'] = {
+            id = 'old-reply',
+            kind = 'assistant',
+            agent = 'hidden-child',
+            model = { providerID = 'provider', modelID = 'child' },
+          }
+          agent_model.initialize_current_model({ restore_from_messages = true }):wait()
+          assert.equals('hidden-child', state.current_mode)
+          state.model.set_variant('child-variant')
+          state.model.set_mode_model_map(override and { build = 'custom/preferred' } or {})
+          local locations = {}
+          connection.operations.list_primary_agents = function(_, location)
+            locations[#locations + 1] = location.directory
+            return Promise.new():resolve({ 'build' })
+          end
+          connection.operations.get_config = function()
+            return Promise.new()
+              :resolve({ model = 'provider/global', agent = { build = { model = 'provider/build' } } })
+          end
+          local selected
+          connection.operations.create_session = function(_, _, _, _, _, choices)
+            selected = choices
+            return Promise.new():resolve({ id = 'independent-root' })
+          end
+          session_runtime.create_new_session('independent-root'):wait()
+          local model = override and 'custom/preferred' or 'provider/build'
+          assert.same({ directory }, locations)
+          assert.same({ mode = 'build', model = model, variant = state.model.saved_variant(model) }, selected)
+          assert.equals('build', state.current_mode)
+          assert.equals(model, state.current_model)
+        end
+      )
+    end
+
+    for _, source in ipairs({ 'session', 'config', 'options' }) do
+      it('sends V1 quick chat with the ' .. source .. ' selection', function()
+        local connection = state.opencode_server
+        connection.protocol = 'v1'
+        state.model.clear()
+        state.model.set_mode_model_map({})
+        connection.operations.list_primary_agents = function()
+          return Promise.new():resolve({ 'build' })
+        end
+        connection.operations.get_config = function()
+          return Promise.new():resolve({ model = 'provider/global', agent = { build = { model = 'provider/build' } } })
+        end
+        local quick = config.values.quick_chat
+        local old_agent, old_model = quick.default_agent, quick.default_model
+        quick.default_agent = source ~= 'session' and 'configured' or nil
+        quick.default_model = source ~= 'session' and 'provider/configured' or nil
+        local created, request
+        connection.operations.create_session = function(_, _, _, _, _, choices)
+          created = choices
+          return Promise.new():resolve({ id = 'detached-chat' })
+        end
+        connection:observe({ id = 'detached-chat' }).request_reply = function(_, params)
+          request = params
+          return { stop = function() end, promise = Promise.new():reject('finished recording quick chat request') }
+        end
+        require('opencode.quick_chat')
+          .quick_chat('inspect', source == 'options' and { agent = 'explicit', model = 'provider/explicit' } or {})
+          :wait()
+        quick.default_agent, quick.default_model = old_agent, old_model
+        assert.same(
+          { mode = 'build', model = 'provider/build', variant = state.model.saved_variant('provider/build') },
+          created
+        )
+        local expected = ({ session = 'build', config = 'configured', options = 'explicit' })[source]
+        assert.equals(expected, request.agent)
+        assert.same({ providerID = 'provider', modelID = expected }, request.model)
+      end)
+    end
+
     for _, explicit in ipairs({ false, true }) do
       it('passes neutral selections at creation, explicit options: ' .. tostring(explicit), function()
         local connection = state.opencode_server
@@ -137,11 +222,15 @@ describe('opencode.services.session_runtime', function()
         state.model.set_mode_model_map({})
         local previous_mode = config.default_mode
         config.default_mode = 'orchestrator'
-        local agents = stub(config_file, 'get_opencode_agents').returns(Promise.new():resolve({ 'orchestrator' }))
-        local defaults = stub(config_file, 'get_opencode_config').returns(Promise.new():resolve({
-          model = 'opencode/gemini-4-argon',
-          agent = { orchestrator = { model = 'opencode-go/glm-5.3-flash' } },
-        }))
+        connection.operations.list_primary_agents = function()
+          return Promise.new():resolve({ 'orchestrator' })
+        end
+        connection.operations.get_config = function()
+          return Promise.new():resolve({
+            model = 'opencode/gemini-4-argon',
+            agent = { orchestrator = { model = 'opencode-go/glm-5.3-flash' } },
+          })
+        end
         local request, selection
         connection.operations.create_session = function(_, _, input, _, _, selected)
           request = input
@@ -170,8 +259,6 @@ describe('opencode.services.session_runtime', function()
           assert.equals(explicit and 'custom/chosen' or 'opencode-go/glm-5.3-flash', state.current_model)
         end)
         config.default_mode = previous_mode
-        agents:revert()
-        defaults:revert()
         assert.is_true(ok, tostring(err))
       end)
     end

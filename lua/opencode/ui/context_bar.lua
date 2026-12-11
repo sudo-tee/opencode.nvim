@@ -3,55 +3,27 @@ local M = {}
 local context = require('opencode.context')
 local icons = require('opencode.ui.icons')
 local state = require('opencode.state')
-local config = require('opencode.config')
 local prompt_guard_indicator = require('opencode.ui.prompt_guard_indicator')
 local winbar = require('opencode.ui.winbar')
-
-local function get_current_file_info(ctx)
-  local current_file = ctx.current_file
-  if not current_file then
-    return nil
-  end
-
-  return {
-    name = current_file.name,
-    path = current_file.path,
-  }
-end
-
-local function get_attached_files_count(ctx)
-  local mentioned_files = ctx.mentioned_files
-  return mentioned_files and #mentioned_files or 0
-end
 
 local function has_selection(ctx)
   local selections = ctx.selections
   return selections and #selections > 0
 end
 
-local function has_cursor_data(ctx)
-  local cursor_data = ctx.cursor_data
-  return cursor_data ~= nil
-end
-
-local function has_diagnostics(ctx)
-  local diagnostics = ctx.linter_errors
-  return diagnostics and #diagnostics > 0
-end
-
-local function format_cursor_data(ctx)
-  local cursor_data = ctx.cursor_data
-  if not cursor_data then
-    return ''
-  end
-  return string.format('L:%d ', cursor_data.line, cursor_data.col)
-end
-
-local function create_winbar_segments()
-  local ctx = context.get_context()
+local function create_winbar_segments(ctx, plan, files)
   local segments = {}
 
-  local current_file = get_current_file_info(ctx)
+  local current_file = ctx.current_file
+  local attached_count = 0
+  for _, file in ipairs(files) do
+    if file.explicit and file.attach then
+      attached_count = attached_count + 1
+    end
+    if current_file and file.path == current_file.path and file.covered then
+      current_file = nil
+    end
+  end
   local current_file_has_review_comment = current_file
     and context.is_context_enabled('review_comments')
     and context.has_review_comment_for_file(current_file.path)
@@ -77,7 +49,6 @@ local function create_winbar_segments()
     })
   end
 
-  local attached_count = get_attached_files_count(ctx)
   if context.is_context_enabled('files') and attached_count > 0 then
     table.insert(segments, {
       icon = icons.get('file'),
@@ -107,44 +78,25 @@ local function create_winbar_segments()
     })
   end
 
-  if context.is_context_enabled('cursor_data') and has_cursor_data(ctx) then
-    table.insert(segments, {
-      icon = icons.get('cursor_data'),
-      text = format_cursor_data(ctx),
-      highlight = 'OpencodeContextSelection',
-    })
-  end
-
-  if context.is_context_enabled('diagnostics') and has_diagnostics(ctx) then
-    local counts = {}
-    local diagnostics = ctx.linter_errors
-    local severity_types = {
-      [vim.diagnostic.severity.ERROR] = 'error',
-      [vim.diagnostic.severity.WARN] = 'warning',
-      [vim.diagnostic.severity.INFO] = 'info',
-    }
-
-    for _, diag in ipairs(diagnostics or {}) do
-      local type_name = severity_types[diag.severity] or 'error'
-      counts[type_name] = (counts[type_name] or 0) + 1
-    end
-
-    local filter_icon = config.context.diagnostics.only_closest and icons.get('filter') or ''
-    for _, type_name in pairs(severity_types) do
-      local count = counts[type_name]
-      if count and count > 0 then
-        table.insert(segments, {
-          icon = icons.get(type_name),
-          text = '(' .. count .. filter_icon .. ')',
-          highlight = 'OpencodeContext' .. type_name:gsub('^%l', string.upper),
-        })
+  for _, group in ipairs(plan.groups) do
+    if group.enabled then
+      local labels = {}
+      for _, row in ipairs(group.rows) do
+        labels[#labels + 1] = row.label .. ' (' .. row.description .. ')'
       end
+      segments[#segments + 1] = {
+        icon = '',
+        text = group.name
+          .. ': '
+          .. (group.error and 'error' or #labels == 0 and 'empty' or table.concat(labels, ', ')),
+        highlight = group.error and 'OpencodeContextWarning' or 'OpencodeContextSelection',
+      }
     end
   end
   return segments
 end
 
-local function format_winbar_text(segments)
+local function format_winbar_text(segments, candidates)
   local right_align = '%='
   if #segments == 0 then
     return right_align
@@ -153,7 +105,7 @@ local function format_winbar_text(segments)
   local parts = {}
 
   for i, segment in ipairs(segments) do
-    local segment_text = segment.icon .. segment.text
+    local segment_text = (segment.icon .. segment.text):gsub('%%', '%%%%'):gsub('[%c]', ' ')
     local highlight = segment.highlight and ('%#' .. segment.highlight .. '#') or ''
 
     table.insert(parts, highlight .. segment_text .. '%*')
@@ -163,30 +115,39 @@ local function format_winbar_text(segments)
     end
   end
 
-  local show_guard_indicator = prompt_guard_indicator.is_denied()
-  local left = show_guard_indicator and prompt_guard_indicator.get_formatted() or ''
+  local left = prompt_guard_indicator.get_formatted(candidates)
   return left .. right_align .. table.concat(parts, '')
 end
 
 function M.setup()
   state.store.subscribe(
-    { 'current_context_config', 'current_code_buf', 'is_opencode_focused', 'context_updated_at', 'user_message_count' },
+    { 'current_context_config', 'current_code_buf', 'is_opencode_focused', 'context_updated_at', 'last_sent_context' },
     function()
       M.render()
     end
   )
 end
 
+local scheduled = false
+local pending_windows
 function M.render(windows)
+  pending_windows = windows
+  if scheduled then
+    return
+  end
+  scheduled = true
   vim.schedule(function()
-    windows = windows or state.windows
-    local win = windows and windows.input_win
-    if not (win and vim.api.nvim_win_is_valid(win)) then
+    scheduled = false
+    local target = pending_windows or state.windows
+    pending_windows = nil
+    local win = target and target.input_win
+    if not state.ui.is_window_in_current_tab(win) then
       return
     end
-    local segments = create_winbar_segments()
-
-    vim.wo[win].winbar = format_winbar_text(segments)
+    local plan, buf = context.ChatContext.preview_providers()
+    local ctx = context.get_context()
+    local files = context.ChatContext.file_candidates(ctx, nil, plan, buf)
+    vim.wo[win].winbar = format_winbar_text(create_winbar_segments(ctx, plan, files), files)
     winbar.update_highlights(win, 'OpencodeContextBar')
   end)
 end

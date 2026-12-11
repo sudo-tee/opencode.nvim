@@ -345,16 +345,10 @@ M.defaults = {
   },
   context = {
     enabled = true,
-    cursor_data = {
-      enabled = false,
-      context_lines = 5, -- Number of lines before and after cursor to include in context
-    },
-    diagnostics = {
-      enabled = true,
-      info = false,
-      warning = true,
-      error = true,
-      only_closest = true, -- Only diagnostics for cursor/selection; disable to include the whole buffer
+    providers = {
+      cursor_data = { enabled = false, context_lines = 5 },
+      diagnostics = { enabled = true, info = false, warning = true, error = true, only_closest = true },
+      git_diff = { enabled = false },
     },
     current_file = {
       enabled = true,
@@ -375,9 +369,6 @@ M.defaults = {
     },
     buffer = {
       enabled = false, -- Disable entire buffer context by default, only used in quick chat
-    },
-    git_diff = {
-      enabled = false,
     },
     -- Clipboard backend for image paste: 'auto' (OS/WSL detection), 'wayland' (wl-paste),
     -- 'x11' (xclip), 'windows' (powershell.exe, slow) or 'macos' (osascript)
@@ -443,11 +434,29 @@ local function update_keymap_prefix(prefix, default_prefix)
   end
 end
 
+function M.normalize_context(context)
+  local ctx = vim.deepcopy(context or {})
+  local moved = {}
+  for _, name in ipairs({ 'cursor_data', 'diagnostics', 'git_diff' }) do
+    if ctx[name] then
+      ctx.providers = ctx.providers or {}
+      ctx.providers[name] = vim.tbl_deep_extend('force', ctx[name], ctx.providers[name] or {}) --[[@as table]]
+      ctx[name] = nil
+      moved[#moved + 1] = 'context.' .. name .. ' -> context.providers.' .. name
+    end
+  end
+  return ctx, moved
+end
+
 --- Setup function to initialize or update the configuration
 --- @param opts OpencodeConfig
 function M.setup(opts)
   opts = opts or {}
-
+  local ctx, moved = M.normalize_context(opts.context)
+  opts = vim.tbl_extend('force', opts, { context = ctx })
+  if #moved > 0 then
+    vim.notify('Deprecated context configuration: ' .. table.concat(moved, ', '), vim.log.levels.WARN)
+  end
   M.values = vim.tbl_deep_extend('force', M.values, opts --[[@as OpencodeConfig]])
 
   if opts.default_global_keymaps == false then

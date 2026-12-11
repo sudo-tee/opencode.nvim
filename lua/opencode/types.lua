@@ -1,15 +1,4 @@
 
----@class OpencodeDiagnostic
----@field message string
----@field severity number
----@field lnum number
----@field col number
----@field end_lnum? number
----@field end_col? number
----@field source? string
----@field code? string|number
----@field user_data? any
-
 ---@class OpencodeSessionSelection
 ---@field mode? string
 ---@field model? string
@@ -346,15 +335,16 @@
 --- TODO: add more picker-specific presets
 
 ---@class OpencodeContextConfig
+---@field providers table<string, table>
 ---@field enabled boolean
----@field cursor_data { enabled: boolean, context_lines?: number }
----@field diagnostics { enabled:boolean, info: boolean, warning: boolean, error: boolean, only_closest: boolean}
+---@field cursor_data? { enabled: boolean, context_lines?: number }
+---@field diagnostics? { enabled:boolean, info?: boolean, warning?: boolean, error?: boolean, only_closest?: boolean}
 ---@field current_file { enabled: boolean }
 ---@field selection { enabled: boolean }
 ---@field review_comments { enabled: boolean }
 ---@field agents { enabled: boolean }
 ---@field buffer { enabled: boolean }
----@field git_diff { enabled: boolean }
+---@field git_diff? { enabled: boolean }
 ---@field clipboard_image_provider OpencodeClipboardImageProvider
 
 ---@alias OpencodeClipboardImageProvider 'auto' | 'wayland' | 'x11' | 'windows' | 'macos'
@@ -363,10 +353,7 @@
 ---| 'current_file'
 ---| 'selection'
 ---| 'review_comments'
----| 'diagnostics'
----| 'cursor_data'
 ---| 'buffer'
----| 'git_diff'
 
 ---@class OpencodeDebugConfig
 ---@field enabled boolean
@@ -420,6 +407,7 @@
 ---@field [string] string[]
 
 ---@class OpencodeConfigModule
+---@field normalize_context fun(context?:table):table,string[]
 ---@field defaults OpencodeConfig
 ---@field values OpencodeConfig
 ---@field setup fun(opts?: OpencodeConfig): nil
@@ -464,7 +452,7 @@
 ---@field context OpencodeContextConfig
 ---@field logging OpencodeLoggingConfig
 ---@field debug OpencodeDebugConfig
----@field prompt_guard? fun(mentioned_files: string[]): boolean
+---@field prompt_guard? fun(file_paths: string[]): boolean
 ---@field child_readonly boolean
 ---@field hooks OpencodeHooks
 ---@field quick_chat OpencodeQuickChatConfig
@@ -614,12 +602,10 @@
 
 ---@class OpencodeContext
 ---@field current_file OpencodeContextFile|nil
----@field cursor_data OpencodeContextCursorData|nil
 ---@field mentioned_files string[]|nil
 ---@field mentioned_subagents string[]|nil
 ---@field selections OpencodeContextSelection[]|nil
 ---@field review_comments? OpencodeContextReviewComment[]
----@field linter_errors OpencodeDiagnostic[]|nil
 ---@field automatic_context? table<string, string> Fingerprints for automatic payloads considered by the last submission
 
 ---@class OpencodeContextSelection
@@ -651,13 +637,6 @@
 ---@field context_after string[]
 ---@field anchor_side_line integer
 ---@field resolution? OpencodeReviewCommentResolution
-
----@class OpencodeContextCursorData
----@field line number
----@field column number
----@field line_content string
----@field lines_before string[]
----@field lines_after string[]
 
 ---@class OpencodeContextFile
 ---@field path string

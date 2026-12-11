@@ -1088,7 +1088,7 @@ describe('V2 protocol editor-context attachments', function()
     assert.equals('msg-user:file:2', entry.content[3].id)
   end)
 
-  it('decodes every attachment name the V2 writer derives from a context source kind', function()
+  it('reads built-in, provider, and unknown text attachments on the same page', function()
     local function attachment(name, data)
       return { data = vim.base64.encode(data), mime = 'text/plain', source = { type = 'inline' }, name = name }
     end
@@ -1102,6 +1102,8 @@ describe('V2 protocol editor-context attachments', function()
         files = {
           attachment('editor-context:buffer:lua/a.lua', 'print(1)'),
           attachment('editor-context:git_diff', 'diff --git a b'),
+          attachment('editor-context:provider:tool:notes', 'provider text'),
+          attachment('editor-context:future:note', 'future text'),
           attachment(
             'editor-context:cursor',
             vim.json.encode({ context_type = 'cursor-data', line = 1, column = 2, line_content = 'x' })
@@ -1134,24 +1136,43 @@ describe('V2 protocol editor-context attachments', function()
         kinds[#kinds + 1] = content.source.kind
       end
     end
-    assert.same({ 'buffer', 'git_diff', 'cursor', 'diagnostics', 'review_comment' }, kinds)
+    assert.same({ 'buffer', 'git_diff', 'provider', 'attachment', 'cursor', 'diagnostics', 'review_comment' }, kinds)
+    local entry = state.entries_by_id['msg-user']
+    local formatter = require('opencode.ui.formatter')
+    assert.same({ kind = 'provider', file_name = 'tool:notes', media_type = 'text/plain' }, entry.content[4].source)
+    assert.equals('provider text', entry.content[4].text)
+    assert.equals('provider text', formatter.format_part(entry.content[4], entry, true).lines[2])
+    assert.equals('future text', formatter.format_part(entry.content[5], entry, true).lines[2])
   end)
 
-  it('still rejects an attachment name that maps to no editor context type', function()
+  it('shows a corrupt attachment by name and keeps the remaining history readable', function()
     local observed = observation('ses-target')
-    local ok, err = pcall(observation_module.ingest_snapshot, observed, {
+    observation_module.ingest_snapshot(observed, {
       {
         id = 'msg-user',
         type = 'user',
         time = { created = 100 },
         text = 'x',
-        files = { { data = 'YQ==', mime = 'text/plain', source = { type = 'inline' }, name = 'editor-context:bogus' } },
+        files = {
+          { data = '!', mime = 'text/plain', source = { type = 'inline' }, name = 'editor-context:2foo:test' },
+          { data = 'YQ==', mime = 'text/plain', source = { type = 'inline' }, name = 'editor-context:bogus' },
+        },
         agents = {},
         skills = {},
       },
+      { id = 'msg-next', type = 'user', time = { created = 101 }, text = 'next message' },
     })
 
-    assert.is_false(ok)
-    assert.matches('unsupported editor context type: bogus', tostring(err))
+    local state = observed:read()
+    assert.equals('current', state.sync.messages.state)
+    assert.equals('next message', state.entries_by_id['msg-next'].content[1].text)
+    local entry = state.entries_by_id['msg-user']
+    local formatter = require('opencode.ui.formatter')
+    local diagnostic = formatter.format_part(entry.content[2], entry, false)
+    assert.equals('editor-context:2foo:test', diagnostic.lines[1])
+    assert.equals('Cannot decode attachment: invalid base64', diagnostic.lines[2])
+    local output = formatter.format_part(entry.content[3], entry, true)
+    assert.same('bogus', output.lines[1])
+    assert.same('a', output.lines[2])
   end)
 end)

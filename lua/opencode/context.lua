@@ -37,6 +37,23 @@ function M.get_context()
   return ChatContext.context
 end
 
+---Submissions pass their frozen candidates; panel checks use the displayed context.
+---@param candidates? {path:string}[]
+---@return boolean allowed
+---@return string? reason
+function M.check_prompt_guard(candidates)
+  if not config.prompt_guard then
+    return true
+  end
+  local files = candidates or ChatContext.file_candidates(M.get_context())
+  return util.check_prompt_allowed(
+    config.prompt_guard,
+    vim.tbl_map(function(file)
+      return file.path
+    end, files)
+  )
+end
+
 ---@return OpencodeContext
 function M.snapshot()
   return vim.deepcopy(ChatContext.context)

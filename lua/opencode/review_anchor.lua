@@ -108,18 +108,25 @@ function M.resolve(comment, lines, hint)
   return { status = 'removed' }
 end
 
----@param comment OpencodeContextReviewComment
----@return OpencodeReviewCommentResolution
-function M.current(comment, hint)
-  local path = util.apply_path_map(comment.file)
+---@param file string
+---@return string[]?
+function M.read_lines(file)
+  local path = util.apply_path_map(file)
   local buf = vim.fn.bufnr(path)
   if buf ~= -1 and vim.api.nvim_buf_is_loaded(buf) then
-    return M.resolve(comment, vim.api.nvim_buf_get_lines(buf, 0, -1, false), hint)
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   end
-  if vim.fn.filereadable(path) == 0 then
-    return { status = 'missing_file' }
+  if vim.fn.filereadable(path) == 1 then
+    return vim.fn.readfile(path)
   end
-  return M.resolve(comment, vim.fn.readfile(path), hint)
+end
+
+---@param comment OpencodeContextReviewComment
+---@param hint? integer
+---@return OpencodeReviewCommentResolution
+function M.current(comment, hint)
+  local lines = M.read_lines(comment.file)
+  return lines and M.resolve(comment, lines, hint) or { status = 'missing_file' }
 end
 
 return M

@@ -306,16 +306,15 @@ local function context_content(part)
   if context_type == nil then
     return legacy_context_content(part)
   end
-  if context_type == 'file-content' and type(metadata.mime) == 'string' then
-    -- V1 carries the buffer media type in part metadata
-    local entry, err = shared_decode_editor_context(context_type, part.text, part.id, part.synthetic, part.ignored)
-    if not entry then
-      return entry, err
-    end
-    entry.source.media_type = metadata.mime
-    return entry
+  if metadata.filename ~= nil and type(metadata.filename) ~= 'string' then
+    return nil, 'invalid editor context filename'
   end
-  return shared_decode_editor_context(context_type, part.text, part.id, part.synthetic, part.ignored)
+  local entry, err =
+    shared_decode_editor_context(context_type, part.text, part.id, part.synthetic, part.ignored, metadata.filename)
+  if entry and context_type == 'file-content' and type(metadata.mime) == 'string' then
+    entry.source.media_type = metadata.mime
+  end
+  return entry, err
 end
 
 local utf16_length = util.utf16_length

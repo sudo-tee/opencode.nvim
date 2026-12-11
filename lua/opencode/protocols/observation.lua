@@ -127,13 +127,19 @@ M.EDITOR_CONTEXT_WIRE_TYPES = {
 --- @param part_id string stable identity for the rendered entry
 --- @param synthetic boolean|nil
 --- @param ignored boolean|nil
+--- @param label string|nil display name for text attachments
 --- @return table|nil entry
 --- @return string|nil err
-function M.decode_editor_context(context_type, text, part_id, synthetic, ignored)
+function M.decode_editor_context(context_type, text, part_id, synthetic, ignored, label)
   local base = { id = part_id, kind = 'editor_context', synthetic = synthetic, ignored = ignored }
 
   if context_type == 'file-content' then
     base.source = { kind = 'buffer', media_type = 'text/plain' }
+    base.text = text
+    return base
+  end
+  if context_type == 'provider' then
+    base.source = { kind = 'provider', file_name = label, media_type = 'text/plain' }
     base.text = text
     return base
   end
@@ -148,7 +154,12 @@ function M.decode_editor_context(context_type, text, part_id, synthetic, ignored
     and context_type ~= 'diagnostics'
     and context_type ~= 'cursor-data'
   then
-    return nil, 'unsupported editor context type: ' .. tostring(context_type)
+    if type(context_type) ~= 'string' then
+      return nil, 'invalid editor context type'
+    end
+    base.source = { kind = 'attachment', file_name = label or context_type }
+    base.text = text
+    return base
   end
 
   local ok, decoded = pcall(vim.json.decode, text)

@@ -3,7 +3,6 @@ local M = {}
 local context = require('opencode.context')
 local icons = require('opencode.ui.icons')
 local state = require('opencode.state')
-local config = require('opencode.config')
 local prompt_guard_indicator = require('opencode.ui.prompt_guard_indicator')
 local winbar = require('opencode.ui.winbar')
 
@@ -29,25 +28,7 @@ local function has_selection(ctx)
   return selections and #selections > 0
 end
 
-local function has_cursor_data(ctx)
-  local cursor_data = ctx.cursor_data
-  return cursor_data ~= nil
-end
-
-local function has_diagnostics(ctx)
-  local diagnostics = ctx.linter_errors
-  return diagnostics and #diagnostics > 0
-end
-
-local function format_cursor_data(ctx)
-  local cursor_data = ctx.cursor_data
-  if not cursor_data then
-    return ''
-  end
-  return string.format('L:%d ', cursor_data.line, cursor_data.col)
-end
-
-local function create_winbar_segments()
+local function create_winbar_segments(plan)
   local ctx = context.get_context()
   local segments = {}
 
@@ -107,44 +88,25 @@ local function create_winbar_segments()
     })
   end
 
-  if context.is_context_enabled('cursor_data') and has_cursor_data(ctx) then
-    table.insert(segments, {
-      icon = icons.get('cursor_data'),
-      text = format_cursor_data(ctx),
-      highlight = 'OpencodeContextSelection',
-    })
-  end
-
-  if context.is_context_enabled('diagnostics') and has_diagnostics(ctx) then
-    local counts = {}
-    local diagnostics = ctx.linter_errors
-    local severity_types = {
-      [vim.diagnostic.severity.ERROR] = 'error',
-      [vim.diagnostic.severity.WARN] = 'warning',
-      [vim.diagnostic.severity.INFO] = 'info',
-    }
-
-    for _, diag in ipairs(diagnostics or {}) do
-      local type_name = severity_types[diag.severity] or 'error'
-      counts[type_name] = (counts[type_name] or 0) + 1
-    end
-
-    local filter_icon = config.context.diagnostics.only_closest and icons.get('filter') or ''
-    for _, type_name in pairs(severity_types) do
-      local count = counts[type_name]
-      if count and count > 0 then
-        table.insert(segments, {
-          icon = icons.get(type_name),
-          text = '(' .. count .. filter_icon .. ')',
-          highlight = 'OpencodeContext' .. type_name:gsub('^%l', string.upper),
-        })
+  for _, group in ipairs(plan.groups) do
+    if group.enabled then
+      local labels = {}
+      for _, row in ipairs(group.rows) do
+        labels[#labels + 1] = row.label .. ' (' .. row.description .. ')'
       end
+      segments[#segments + 1] = {
+        icon = '',
+        text = group.name
+          .. ': '
+          .. (group.error and 'error' or #labels == 0 and 'empty' or table.concat(labels, ', ')),
+        highlight = group.error and 'OpencodeContextWarning' or 'OpencodeContextSelection',
+      }
     end
   end
   return segments
 end
 
-local function format_winbar_text(segments)
+local function format_winbar_text(segments, candidates)
   local right_align = '%='
   if #segments == 0 then
     return right_align
@@ -153,7 +115,7 @@ local function format_winbar_text(segments)
   local parts = {}
 
   for i, segment in ipairs(segments) do
-    local segment_text = segment.icon .. segment.text
+    local segment_text = (segment.icon .. segment.text):gsub('%%', '%%%%'):gsub('[%c]', ' ')
     local highlight = segment.highlight and ('%#' .. segment.highlight .. '#') or ''
 
     table.insert(parts, highlight .. segment_text .. '%*')
@@ -163,7 +125,7 @@ local function format_winbar_text(segments)
     end
   end
 
-  local left = prompt_guard_indicator.get_formatted()
+  local left = prompt_guard_indicator.get_formatted(candidates)
   return left .. right_align .. table.concat(parts, '')
 end
 
@@ -176,16 +138,27 @@ function M.setup()
   )
 end
 
+local scheduled = false
+local pending_windows
 function M.render(windows)
+  pending_windows = windows
+  if scheduled then
+    return
+  end
+  scheduled = true
   vim.schedule(function()
-    windows = windows or state.windows
-    local win = windows and windows.input_win
-    if not (win and vim.api.nvim_win_is_valid(win)) then
+    scheduled = false
+    local target = pending_windows or state.windows
+    pending_windows = nil
+    local win = target and target.input_win
+    if not state.ui.is_window_in_current_tab(win) then
       return
     end
-    local segments = create_winbar_segments()
+    local plan = context.ChatContext.preview_providers()
+    local segments = create_winbar_segments(plan)
 
-    vim.wo[win].winbar = format_winbar_text(segments)
+    vim.wo[win].winbar =
+      format_winbar_text(segments, context.ChatContext.file_candidates(context.get_context(), nil, plan))
     winbar.update_highlights(win, 'OpencodeContextBar')
   end)
 end

@@ -1,4 +1,5 @@
 local base_context = require('opencode.context.base_context')
+local providers = require('opencode.context.providers')
 local util = require('opencode.util')
 local state = require('opencode.state')
 local Promise = require('opencode.promise')
@@ -12,8 +13,6 @@ M.context = {
   review_comments = {},
   mentioned_subagents = {},
   current_file = nil,
-  cursor_data = nil,
-  linter_errors = nil,
 }
 
 local cleared_selections = {}
@@ -201,44 +200,6 @@ local function capture_selection(selection)
   }
 end
 
----@param diagnostics OpencodeDiagnostic[]
----@param range? { start_line: integer, end_line: integer }|nil
----@return table
-local function capture_diagnostics(diagnostics, range)
-  local diag_list = {}
-  for _, diag in ipairs(diagnostics) do
-    if not range or (diag.lnum >= range.start_line and diag.lnum <= range.end_line) then
-      local short_msg = diag.message:gsub('%s+', ' '):gsub('^%s', ''):gsub('%s$', '')
-      table.insert(
-        diag_list,
-        { msg = short_msg, severity = diag.severity, pos = 'l' .. diag.lnum + 1 .. ':c' .. diag.col + 1 }
-      )
-    end
-  end
-  return {
-    text = vim.json.encode({ context_type = 'diagnostics', content = diag_list }),
-    source = { kind = 'diagnostics' },
-  }
-end
-
----@param cursor_data table
----@param buf integer
----@return table
-local function capture_cursor_data(cursor_data, buf)
-  local lang = util.get_markdown_language(vim.api.nvim_buf_get_name(buf))
-  return {
-    text = vim.json.encode({
-      context_type = 'cursor-data',
-      line = cursor_data.line,
-      column = cursor_data.column,
-      line_content = string.format('`````%s\n%s\n`````', lang, cursor_data.line_content),
-      lines_before = cursor_data.lines_before,
-      lines_after = cursor_data.lines_after,
-    }),
-    source = { kind = 'cursor' },
-  }
-end
-
 ---@param item table
 ---@param prompt string
 local function attach_mention(item, prompt)
@@ -257,15 +218,6 @@ local function capture_buffer(buf)
   return {
     text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n'),
     source = { kind = 'buffer', file_name = rel_path },
-  }
-end
-
----@param diff_text string
----@return table
-local function capture_git_diff(diff_text)
-  return {
-    text = diff_text,
-    source = { kind = 'git_diff' },
   }
 end
 
@@ -459,54 +411,6 @@ function M.get_mentioned_subagents()
   return M.context.mentioned_subagents or {}
 end
 
--- Chat-context-aware get_diagnostics that considers stored selections
----@param buf integer
----@param context_config? OpencodeContextConfig
----@param range? { start_line: integer, end_line: integer }
----@return OpencodeDiagnostic[]|nil
-function M.get_diagnostics(buf, context_config, range)
-  -- Use explicit range if provided
-  if range then
-    return base_context.get_diagnostics(buf, context_config, range)
-  end
-
-  if M.context.selections and #M.context.selections > 0 then
-    local selection_ranges = {}
-
-    for _, sel in ipairs(M.context.selections) do
-      if sel.lines then
-        -- Handle both formats: "1, 5" and "1-5"
-        local start_line, end_line = sel.lines:match('(%d+)[,%-]%s*(%d+)')
-        if not start_line then
-          -- Single line case like "5, 5" or just "5"
-          start_line = sel.lines:match('(%d+)')
-          end_line = start_line
-        end
-
-        if start_line then
-          local start_num = tonumber(start_line)
-          local end_num = tonumber(end_line)
-
-          if start_num and end_num then
-            -- Convert to 0-based
-            local selection_range = {
-              start_line = start_num - 1,
-              end_line = end_num - 1,
-            }
-            table.insert(selection_ranges, selection_range)
-          end
-        end
-      end
-    end
-
-    if #selection_ranges > 0 then
-      return base_context.get_diagnostics(buf, context_config, selection_ranges)
-    end
-  end
-
-  return base_context.get_diagnostics(buf, context_config, nil)
-end
-
 ---@param current_file table|nil
 ---@return boolean, boolean -- should_update, is_different_file
 function M.should_update_current_file(current_file)
@@ -565,18 +469,15 @@ function M.load()
     return
   end
 
-  local buf, win = base_context.get_current_buf()
+  local buf = base_context.get_current_buf()
 
-  if not buf or not win then
+  if not buf then
     return
   end
 
   local prev_current_file = vim.deepcopy(M.context.current_file)
-  local prev_cursor_data = vim.deepcopy(M.context.cursor_data)
-  local prev_linter_errors = vim.deepcopy(M.context.linter_errors)
 
   local current_file = base_context.get_current_file(buf)
-  local cursor_data = base_context.get_current_cursor_data(buf, win)
 
   local should_update_file = M.should_update_current_file(current_file)
 
@@ -588,14 +489,7 @@ function M.load()
     end
   end
 
-  M.context.cursor_data = cursor_data
-  M.context.linter_errors = M.get_diagnostics(buf, nil, nil)
-
-  if
-    not vim.deep_equal(prev_current_file, M.context.current_file)
-    or not vim.deep_equal(prev_cursor_data, M.context.cursor_data)
-    or not vim.deep_equal(prev_linter_errors, M.context.linter_errors)
-  then
+  if not vim.deep_equal(prev_current_file, M.context.current_file) then
     state.context.set_context_updated_at(vim.uv.now())
   end
 
@@ -633,49 +527,10 @@ set_file_sent_timestamps = function(current_file)
   end
 end
 
----@class OpencodeAutomaticContextPayload
----@field key string
----@field part table
----@field present boolean
----@field cleared table
-
----Return automatic payload parts changed since the previous accepted submission.
----@param payloads OpencodeAutomaticContextPayload[]
----@param previous_context? OpencodeContext
----@param submission_context? OpencodeContext
----@return table[]
-function M.delta_context(payloads, previous_context, submission_context)
-  local delta = {}
-  if not submission_context then
-    for _, payload in ipairs(payloads) do
-      if payload.present then
-        delta[#delta + 1] = payload.part
-      end
-    end
-    return delta
-  end
-
-  local previous = previous_context and previous_context.automatic_context or {}
-  submission_context.automatic_context = {}
-  for _, payload in ipairs(payloads) do
-    local fingerprint = vim.fn.sha256(payload.part.text)
-    local previous_fingerprint = previous[payload.key]
-    submission_context.automatic_context[payload.key] = fingerprint
-    if previous_fingerprint ~= fingerprint then
-      if payload.present then
-        delta[#delta + 1] = payload.part
-      elseif previous_fingerprint ~= nil then
-        delta[#delta + 1] = payload.cleared
-      end
-    end
-  end
-  return delta
-end
-
 ---@param data OpencodeContext
 ---@param context_config? OpencodeContextConfig
 ---@return {path:string, explicit:boolean, normalized?:string, part?:table}[]
-function M.file_candidates(data, context_config)
+function M.file_candidates(data, context_config, provider_plan)
   local candidates, seen = {}, {}
   local function add(path, explicit)
     if not seen[path] then
@@ -689,48 +544,81 @@ function M.file_candidates(data, context_config)
   if data.current_file and base_context.is_context_enabled('current_file', context_config) then
     add(data.current_file.path, false)
   end
+  for _, path in ipairs(provider_plan.references) do
+    add(path, false)
+  end
   return candidates
 end
 
 ---@param context_config? OpencodeContextConfig
 ---@return OpencodeContext
-function M.submission_snapshot(context_config)
-  local snapshot = vim.deepcopy(M.context)
+function M.submission_snapshot(context_config, new_session)
+  local snapshot = new_session and { mentioned_subagents = vim.list_slice(M.get_mentioned_subagents()) }
+    or vim.deepcopy(M.context)
   local buf = base_context.get_current_buf()
   if buf then
     local current_file = base_context.get_current_file(buf, context_config)
-    if M.should_update_current_file(current_file) then
+    if new_session or M.should_update_current_file(current_file) then
       snapshot.current_file = current_file
     end
   end
   return snapshot
 end
 
+local function provider_context(target, range)
+  local buf, win = base_context.get_current_buf()
+  if not range and buf == vim.api.nvim_get_current_buf() and vim.fn.mode():match('[vV\022]') then
+    local anchor, cursor = vim.fn.line('v'), vim.fn.line('.')
+    range = { start = math.min(anchor, cursor), stop = math.max(anchor, cursor) }
+  end
+  return {
+    session_id = target.session and target.session.id,
+    cwd = target.location.directory,
+    buf = buf,
+    win = win,
+    range = range,
+  }
+end
+
+function M.preview_providers()
+  return providers.plan(
+    provider_context(state.session.submission_target()),
+    nil,
+    state.last_sent_context and state.last_sent_context.automatic_context
+  )
+end
+
 ---@param context_data OpencodeContext
 ---@param context_config? OpencodeContextConfig
 ---@param range? {start:integer,stop:integer}
-function M.capture_message(context_data, context_config, range)
-  local buf, win = base_context.get_current_buf()
+function M.capture_message(context_data, context_config, range, previous_context, target)
+  local ctx = provider_context(target, range)
+  local buf = ctx.buf
+  local plan = providers.plan(ctx, context_config, previous_context and previous_context.automatic_context)
   local captured = {
-    files = M.file_candidates(context_data, context_config),
+    files = M.file_candidates(context_data, context_config, plan),
+    providers = plan,
     agents = context_data.mentioned_subagents or {},
     selections = {},
-    automatic = {},
     review_comments = context_data.review_comments or {},
     comment_files = {},
     auto_review = base_context.is_context_enabled('review_comments', context_config),
-    session_id = state.active_session and state.active_session.id,
+    session_id = ctx.session_id,
     connection = state.opencode_server,
   }
   -- Guards see every attached spelling; the request needs only one part per resolved file.
   local attached = {}
   for _, file in ipairs(captured.files) do
-    if file.explicit or (buf and not context_data.current_file.sent_at) then
-      local path = vim.fn.resolve(vim.fn.fnamemodify(file.path, ':p'))
-      if not attached[path] then
-        file.normalized, file.part = path, capture_file(file.path)
-        attached[path] = true
-      end
+    local path = vim.fn.resolve(vim.fn.fnamemodify(file.path, ':p'))
+    local current = context_data.current_file
+    local send_current = buf
+      and current
+      and file.path == current.path
+      and not current.sent_at
+      and base_context.is_context_enabled('current_file', context_config)
+    if not attached[path] and not plan.covered[path] and (file.explicit or send_current or plan.files[path]) then
+      file.normalized, file.part = path, capture_file(file.path)
+      attached[path] = true
     end
   end
   for _, comment in ipairs(captured.review_comments) do
@@ -770,25 +658,8 @@ function M.capture_message(context_data, context_config, range)
       path = selection.file and vim.fn.resolve(vim.fn.fnamemodify(selection.file.path, ':p')),
     }
   end
-  local automatic_context = captured.automatic
   if base_context.is_context_enabled('buffer', context_config) then
-    local buffer = capture_buffer(buf)
-    automatic_context[#automatic_context + 1] = { key = 'buffer', part = buffer, present = true, cleared = buffer }
-  end
-  local diag_range = range and { start_line = math.floor(range.start) - 1, end_line = math.floor(range.stop) - 1 }
-  local diagnostics = M.get_diagnostics(buf, context_config, diag_range)
-  if diagnostics then
-    local part = capture_diagnostics(diagnostics, diag_range)
-    automatic_context[#automatic_context + 1] =
-      { key = 'diagnostics', part = part, present = #diagnostics > 0, cleared = part }
-  end
-  local cursor = base_context.get_current_cursor_data(buf, win, context_config)
-  if cursor then
-    local part = capture_cursor_data(cursor, buf)
-    automatic_context[#automatic_context + 1] = { key = 'cursor_data', part = part, present = true, cleared = part }
-  end
-  if base_context.is_context_enabled('git_diff', context_config) then
-    captured.git_directory = vim.fn.getcwd()
+    captured.buffer = capture_buffer(buf)
   end
   return captured
 end
@@ -857,7 +728,9 @@ function M.assemble_message(prompt, captured, previous_context, submission_conte
     request.context[#request.context + 1] = selection.part
   end
   for _, file in ipairs(captured.files) do
-    if file.part and (file.explicit or not covered_paths[file.normalized]) then
+    if
+      file.part and (file.explicit or captured.providers.files[file.normalized] or not covered_paths[file.normalized])
+    then
       local part = vim.tbl_extend('force', {}, file.part)
       if file.explicit then
         attach_mention(part, prompt)
@@ -870,25 +743,40 @@ function M.assemble_message(prompt, captured, previous_context, submission_conte
     attach_mention(agent, prompt)
     request.agents[#request.agents + 1] = agent
   end
-  local automatic_context = vim.list_slice(captured.automatic)
-  if captured.git_directory then
-    local diff_text = base_context.staged_diff(captured.git_directory)
-    local git_diff = capture_git_diff(diff_text or '')
-    automatic_context[#automatic_context + 1] = {
-      key = 'git_diff',
-      part = git_diff,
-      present = diff_text ~= nil and diff_text ~= '',
-      cleared = capture_git_diff('No staged changes.'),
-    }
+  local fingerprints = captured.providers.fingerprints
+  if captured.buffer then
+    fingerprints.buffer = vim.fn.sha256(captured.buffer.text)
+    if
+      not previous_context
+      or not previous_context.automatic_context
+      or previous_context.automatic_context.buffer ~= fingerprints.buffer
+    then
+      request.context[#request.context + 1] = captured.buffer
+    end
   end
-
-  vim.list_extend(request.context, M.delta_context(automatic_context, previous_context, submission_context))
+  vim.list_extend(request.context, captured.providers.parts)
+  if submission_context then
+    submission_context.automatic_context = fingerprints
+    if
+      submission_context.current_file
+      and captured.providers.covered[vim.fn.resolve(submission_context.current_file.path)]
+    then
+      submission_context.current_file = nil
+    end
+  end
   return request
 end
 
 M.format_message = Promise.async(function(prompt, opts)
   opts = opts or {}
-  local captured = M.capture_message(opts.submission_context or M.context, opts.context_config, opts.range)
+  local explicit = require('opencode.config').normalize_context(opts.context_config)
+  local captured = M.capture_message(
+    opts.submission_context or M.context,
+    explicit,
+    opts.range,
+    opts.previous_context,
+    state.session.submission_target()
+  )
   return M.assemble_message(prompt, captured, opts.previous_context, opts.submission_context)
 end)
 

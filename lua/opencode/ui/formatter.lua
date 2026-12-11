@@ -990,7 +990,7 @@ local function format_editor_context(output, part, context)
   if source and (source.kind == 'provider' or source.kind == 'attachment') then
     local label = source.file_name or source.kind
     local line = output:add_line(label)
-    if label:sub(1, 1) == '/' and vim.fn.filereadable(label) == 1 then
+    if util.is_absolute_path(label) and vim.fn.filereadable(label) == 1 then
       output:add_target({ kind = 'file', path = label, range = { line = line, start_col = 0, end_col = #label } })
     end
     output:add_lines(vim.split(part.text, '\n', { plain = true }))

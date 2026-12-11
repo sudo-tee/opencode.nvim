@@ -89,6 +89,24 @@ function M.active_observation()
   return connection:observe(ref)
 end
 
+---@param new_session? boolean
+---@return OpencodeSubmissionTarget
+function M.submission_target(new_session)
+  local target = { tab_id = store.get('active_session_tab'), connection = store.get('opencode_server') }
+  if new_session or (not target.tab_id and not store.get('active_session')) then
+    target.location = { directory = vim.fn.getcwd() }
+  else
+    target.session = store.get('active_session')
+    local observation = M.active_observation()
+    local fact = observation and observation:read().session
+    target.location = (fact and fact.location)
+      or (target.session and target.session.location)
+      or { directory = store.get('current_cwd') or vim.fn.getcwd() }
+  end
+  target.location = vim.deepcopy(target.location)
+  return target
+end
+
 function M.clear_active()
   if store.get('active_session') then
     local runtime = session_tabs.current()

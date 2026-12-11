@@ -371,16 +371,16 @@ require('opencode').setup({
   },
   context = {
     enabled = true,
-    cursor_data = {
-      enabled = false,
-      context_lines = 5, -- Number of lines before and after cursor to include in context
-    },
-    diagnostics = {
-      enabled = true,
-      info = false,
-      warning = true,
-      error = true,
-      only_closest = true, -- Only diagnostics for cursor/selection; disable to include the whole buffer
+    providers = {
+      cursor_data = { enabled = false, context_lines = 5 },
+      diagnostics = {
+        enabled = true,
+        info = false,
+        warning = true,
+        error = true,
+        only_closest = true, -- Without an explicit range, use the cursor line
+      },
+      git_diff = { enabled = false },
     },
     current_file = {
       enabled = true,
@@ -401,9 +401,6 @@ require('opencode').setup({
     },
     buffer = {
       enabled = false, -- Disable entire buffer context by default, only used in quick chat
-    },
-    git_diff = {
-      enabled = false,
     },
     -- Clipboard backend for image paste: 'auto' (OS/WSL detection), 'wayland' (wl-paste),
     -- 'x11' (xclip), 'windows' (powershell.exe, slow) or 'macos' (osascript)
@@ -624,13 +621,18 @@ require('opencode').setup({
   context = {
     current_file = { enabled = false },
     selection = { enabled = true },
-    diagnostics = { only_closest = false, info = false, warning = true, error = true },
+    providers = {
+      diagnostics = { only_closest = false, info = false, warning = true, error = true },
+    },
   },
 })
 ```
 
 Cursor context is off by default; enable it with
-`context.cursor_data = { enabled = true, context_lines = 5 }`.
+`context.providers.cursor_data = { enabled = true, context_lines = 5 }`.
+The previous `context.cursor_data`, `context.diagnostics`, and `context.git_diff`
+settings are deprecated. Move their options under `context.providers`; when
+both forms set the same option, the new key wins.
 Current and mentioned file display paths are controlled by
 `context.current_file.show_full_path` and `context.files.show_full_path`.
 

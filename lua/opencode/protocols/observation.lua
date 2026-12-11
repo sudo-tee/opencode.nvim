@@ -107,6 +107,7 @@ end
 --- both adapters translate through this one table.
 ---@type table<string, string>
 M.EDITOR_CONTEXT_WIRE_TYPES = {
+  provider = 'provider',
   selection = 'selection',
   review_comment = 'review-comment',
   diagnostics = 'diagnostics',

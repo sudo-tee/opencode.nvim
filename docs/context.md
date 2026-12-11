@@ -13,15 +13,22 @@ what will be sent. Type `#` in insert mode to toggle or remove items.
 | Current file | On | The last code buffer you were in before the panel |
 | Visual selection | On | Added with `<leader>oy`, with file and line numbers |
 | Mentioned files | On | Files added with `@` or `~` |
-| Diagnostics | Warnings and errors | Only those at the cursor or selection |
+| Diagnostics | Warnings and errors | In the explicit range, otherwise on the cursor line; adding a selection to the draft does not narrow diagnostics |
 | Review comments | On | Comments saved in a [session diff](review.md) |
 | Cursor data | Off | Cursor line and 5 lines either side |
 | Entire buffer | Off | Contents of the current buffer |
-| Git diff | Off | Staged changes (`git diff --cached`) |
+| Git diff | Off | The latest staged diff collected for the chat directory; sending does not wait for Git |
 
 Each row has a setting under `context`; see
 [Configuration](configuration.md#context). `context.enabled = false` turns off
-all automatic context.
+all automatic context. Cursor data, diagnostics, and staged diffs use the
+same [context provider API](extensions.md#context-providers) as recipes.
+
+The Git recipe checks the index when the plugin starts, the target directory
+changes, Neovim regains focus, a shell command finishes, or you leave a
+terminal buffer. It prepares the result even when attachments are off, so a
+one-off `:Opencode run explain #git_diff` can use it without waiting for Git.
+An index change made by another process is not visible until the next check.
 
 ## Add a selection
 

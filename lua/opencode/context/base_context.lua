@@ -8,9 +8,17 @@ local M = {}
 ---@return integer|nil, integer|nil
 function M.get_current_buf()
   local curr_buf = state.current_code_buf or vim.api.nvim_get_current_buf()
+  ---@cast curr_buf integer
   if util.is_buf_a_file(curr_buf) then
-    local win = vim.fn.win_findbuf(curr_buf --[[@as integer]])[1]
-    return curr_buf, state.last_code_win_before_opencode or win or vim.api.nvim_get_current_win()
+    local win = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_get_buf(win) == curr_buf then
+      return curr_buf, win
+    end
+    local last_win = state.last_code_win_before_opencode
+    if last_win and vim.api.nvim_win_is_valid(last_win) and vim.api.nvim_win_get_buf(last_win) == curr_buf then
+      return curr_buf, last_win
+    end
+    return curr_buf, vim.fn.win_findbuf(curr_buf)[1]
   end
 end
 
@@ -42,23 +50,12 @@ function M.is_context_enabled(context_key, context_config)
 end
 
 ---@param buf integer
----@param context_config? OpencodeContextConfig
----@param range? { start_line: integer, end_line: integer } | { start_line: integer, end_line: integer }[]
----@return OpencodeDiagnostic[]|nil
-function M.get_diagnostics(buf, context_config, range)
-  if not M.is_context_enabled('diagnostics', context_config) then
-    return nil
-  end
-
-  local current_conf = vim.tbl_get(state, 'current_context_config', 'diagnostics') or {}
-  if current_conf.enabled == false then
-    return {}
-  end
-
-  local global_conf = vim.tbl_get(config --[[@as table]], 'context', 'diagnostics') or {}
-  local override_conf = context_config and vim.tbl_get(context_config, 'diagnostics') or {}
-  local diagnostic_conf = vim.tbl_deep_extend('force', global_conf, current_conf, override_conf) or {}
-
+---@param win integer?
+---@param range OpencodeSelectionRange?
+---@param diagnostic_conf {error:boolean,warning:boolean,info:boolean,only_closest:boolean}
+---@return string?
+function M.diagnostic_text(buf, win, range, diagnostic_conf)
+  ---@type vim.diagnostic.Severity[]
   local severity_levels = {}
   if diagnostic_conf.error then
     table.insert(severity_levels, vim.diagnostic.severity.ERROR)
@@ -70,64 +67,30 @@ function M.get_diagnostics(buf, context_config, range)
     table.insert(severity_levels, vim.diagnostic.severity.INFO)
   end
 
-  local diagnostics = {}
+  local lnum
+  if not range and diagnostic_conf.only_closest then
+    if not win then
+      return nil
+    end
+    local cursor = vim.api.nvim_win_get_cursor(win)
+    ---@cast cursor [integer, integer]
+    lnum = cursor[1] - 1
+  end
 
-  local ranges = nil
-  if range then
-    if range[1] and type(range[1]) == 'table' then
-      ranges = range
-    else
-      ranges = { range }
+  local lines = {}
+  ---@type table<integer,string>
+  local names = { 'ERROR', 'WARNING', 'INFO', 'HINT' }
+  for _, diag in ipairs(vim.diagnostic.get(buf, { severity = severity_levels, lnum = lnum })) do
+    local line = diag.lnum + 1
+    if not range or (line >= range.start and line <= range.stop) then
+      local msg = vim.trim((diag.message:gsub('%s+', ' ')))
+      local severity = diag.severity --[[@as integer]]
+      lines[#lines + 1] = ('  Line %d, Col %d [%s]: %s'):format(line, diag.col + 1, names[severity], msg)
     end
   end
-
-  if diagnostic_conf.only_closest then
-    if ranges then
-      for _, r in ipairs(ranges) do
-        for line_num = r.start_line, r.end_line do
-          local line_diagnostics = vim.diagnostic.get(buf, {
-            lnum = line_num,
-            severity = severity_levels,
-          })
-          for _, diag in ipairs(line_diagnostics) do
-            table.insert(diagnostics, diag)
-          end
-        end
-      end
-    else
-      -- Get diagnostics for current cursor line only
-      local win = vim.fn.win_findbuf(buf)[1]
-      local cursor_pos = vim.fn.getcurpos(win)
-      local line_diagnostics = vim.diagnostic.get(buf, {
-        lnum = cursor_pos[2] - 1,
-        severity = severity_levels,
-      })
-      diagnostics = line_diagnostics
-    end
-  else
-    diagnostics = vim.diagnostic.get(buf, { severity = severity_levels })
+  if #lines > 0 then
+    return '[DIAGNOSTICS]:\n' .. table.concat(lines, '\n')
   end
-
-  if #diagnostics == 0 then
-    return {}
-  end
-
-  local opencode_diagnostics = {}
-  for _, diag in ipairs(diagnostics) do
-    table.insert(opencode_diagnostics, {
-      message = diag.message,
-      severity = diag.severity,
-      lnum = diag.lnum,
-      col = diag.col,
-      end_lnum = diag.end_lnum,
-      end_col = diag.end_col,
-      source = diag.source,
-      code = diag.code,
-      user_data = diag.user_data,
-    })
-  end
-
-  return opencode_diagnostics, ranges
 end
 
 ---@param buf integer
@@ -164,26 +127,25 @@ end
 
 ---@param buf integer
 ---@param win integer
----@param context_config? OpencodeContextConfig
----@return table|nil
-function M.get_current_cursor_data(buf, win, context_config)
-  if not M.is_context_enabled('cursor_data', context_config) then
-    return nil
+---@param num_lines integer
+---@return string
+function M.cursor_text(buf, win, num_lines)
+  local file = vim.api.nvim_buf_get_name(buf)
+  local lang = util.get_markdown_language(file)
+  local cursor = vim.api.nvim_win_get_cursor(win)
+  ---@cast cursor [integer, integer]
+  local row, col = cursor[1], cursor[2]
+  local parts = { ('[CURSOR POSITION]: File %s ,Line %d, Column %d'):format(file, row, col + 1) }
+  local function section(label, first, last)
+    local lines = vim.api.nvim_buf_get_lines(buf, first, last, false)
+    if #lines > 0 then
+      vim.list_extend(parts, { label, '```' .. lang, table.concat(lines, '\n'), '```' })
+    end
   end
-
-  local num_lines = config.context.cursor_data.context_lines --[[@as integer]] or 0
-  local cursor_pos = vim.fn.getcurpos(win)
-  local start_line = (cursor_pos[2] - 1) --[[@as integer]]
-  local cursor_content = vim.api.nvim_buf_get_lines(buf, start_line, cursor_pos[2], false)[1] or ''
-  local lines_before = vim.api.nvim_buf_get_lines(buf, math.max(0, start_line - num_lines), start_line, false)
-  local lines_after = vim.api.nvim_buf_get_lines(buf, cursor_pos[2], cursor_pos[2] + num_lines, false)
-  return {
-    line = cursor_pos[2],
-    column = cursor_pos[3],
-    line_content = cursor_content,
-    lines_before = lines_before,
-    lines_after = lines_after,
-  }
+  section('[BEFORE CURSOR]:', math.max(0, row - num_lines - 1), row - 1)
+  section('[CURRENT LINE]:', row - 1, row)
+  section('[AFTER CURSOR]:', row, row + num_lines)
+  return table.concat(parts, '\n')
 end
 
 ---@param context_config? OpencodeContextConfig
@@ -243,7 +205,9 @@ function M.get_current_selection(context_config, range)
   }
 end
 
-local function staged_diff(directory)
+---@param directory string
+---@return string?
+function M.staged_diff(directory)
   -- Optional context must not prevent sending from non-repositories or after Git failures.
   local ok, output = pcall(function()
     return Promise.system({ 'git', 'diff', '--cached', '--minimal' }, { cwd = directory }):await()
@@ -253,14 +217,6 @@ local function staged_diff(directory)
   end
   return output.stdout
 end
-
-M.staged_diff = staged_diff
-
-M.get_git_diff = Promise.async(function(context_config)
-  if M.is_context_enabled('git_diff', context_config) then
-    return staged_diff(vim.fn.getcwd())
-  end
-end)
 
 ---@param file table
 ---@param content string

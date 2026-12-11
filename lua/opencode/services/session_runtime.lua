@@ -426,8 +426,9 @@ end
 ---@field location OpencodeLocation
 
 ---@param opts? OpenOpts
+---@param invocation_location? OpencodeLocation
 ---@return OpencodeSubmissionTarget?
-local function open(opts)
+local function open(opts, invocation_location)
   opts = opts or { focus = 'input', new_session = false }
   open_generation = open_generation + 1
   local request = open_generation
@@ -510,11 +511,22 @@ local function open(opts)
     error('Server failed to start', 0)
   end
 
+  if
+    opts.new_session
+    and (
+      session_tabs.active_id() ~= selected_id
+      or (state.active_session and state.active_session.id) ~= (selected_session and selected_session.id)
+    )
+  then
+    state.ui.set_opening(false)
+    return nil
+  end
   M.check_cwd()
 
   local ok, err = pcall(function()
     if opts.new_session then
       state.session.clear_active()
+      selected_session = nil
       agent_model.ensure_current_mode():await()
     else
       agent_model.ensure_current_mode():await()
@@ -558,7 +570,7 @@ local function open(opts)
     tab_id = selected_id,
     session = selected_session,
     connection = server,
-    location = selected_session and selected_session.location or { directory = editor_cwd },
+    location = (selected_session and selected_session.location) or invocation_location or { directory = editor_cwd },
   }
 end
 
@@ -569,9 +581,7 @@ M.open = Promise.async(function(opts)
 end)
 
 ---The binding established by this open, never one imposed by a concurrent action.
-M.open_skill_target = Promise.async(function()
-  return open({ new_session = false, focus = 'output' })
-end)
+M.open_target = Promise.async(open)
 
 ---@param selected? OpencodeSessionSelection
 local create_session = Promise.async(function(connection, location, title_or_opts, selected)

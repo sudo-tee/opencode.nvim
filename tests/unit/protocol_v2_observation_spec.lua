@@ -1088,7 +1088,7 @@ describe('V2 protocol editor-context attachments', function()
     assert.equals('msg-user:file:2', entry.content[3].id)
   end)
 
-  it('decodes every attachment name the V2 writer derives from a context source kind', function()
+  it('reads built-in, provider, and unknown text attachments on the same page', function()
     local function attachment(name, data)
       return { data = vim.base64.encode(data), mime = 'text/plain', source = { type = 'inline' }, name = name }
     end
@@ -1139,7 +1139,8 @@ describe('V2 protocol editor-context attachments', function()
     assert.same({ 'buffer', 'git_diff', 'provider', 'attachment', 'cursor', 'diagnostics', 'review_comment' }, kinds)
     local entry = state.entries_by_id['msg-user']
     local formatter = require('opencode.ui.formatter')
-    assert.equals('tool:notes', entry.content[4].source.file_name)
+    assert.same({ kind = 'provider', file_name = 'tool:notes', media_type = 'text/plain' }, entry.content[4].source)
+    assert.equals('provider text', entry.content[4].text)
     assert.equals('provider text', formatter.format_part(entry.content[4], entry, true).lines[2])
     assert.equals('future text', formatter.format_part(entry.content[5], entry, true).lines[2])
   end)
@@ -1173,32 +1174,5 @@ describe('V2 protocol editor-context attachments', function()
     local output = formatter.format_part(entry.content[3], entry, true)
     assert.same('bogus', output.lines[1])
     assert.same('a', output.lines[2])
-  end)
-
-  it('maps provider attachments to text context with their display name', function()
-    local observed = observation('ses-target')
-    observation_module.ingest_snapshot(observed, {
-      {
-        id = 'msg-user',
-        type = 'user',
-        time = { created = 100 },
-        text = 'x',
-        files = {
-          {
-            data = vim.base64.encode('provider output'),
-            mime = 'text/plain',
-            source = { type = 'inline' },
-            name = 'editor-context:provider:diagnostics',
-          },
-        },
-        agents = {},
-        skills = {},
-      },
-    })
-
-    local context_entry = observed:read().entries_by_id['msg-user'].content[2]
-    assert.equals('editor_context', context_entry.kind)
-    assert.same({ kind = 'provider', file_name = 'diagnostics', media_type = 'text/plain' }, context_entry.source)
-    assert.equals('provider output', context_entry.text)
   end)
 end)

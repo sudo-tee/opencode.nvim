@@ -42,6 +42,9 @@ end
 ---@return boolean allowed
 ---@return string? reason
 function M.check_prompt_guard(candidates)
+  if not config.prompt_guard then
+    return true
+  end
   local files = candidates or ChatContext.file_candidates(M.get_context())
   return util.check_prompt_allowed(
     config.prompt_guard,

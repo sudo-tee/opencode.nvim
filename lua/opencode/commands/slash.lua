@@ -90,6 +90,17 @@ function M.execute_builtin(slash_cmd, args)
   return command and command.fn(args)
 end
 
+local function custom_command(slash_cmd, def)
+  return {
+    slash_cmd = slash_cmd,
+    desc = def.desc,
+    args = def.args == true,
+    fn = function(args)
+      return M.execute_builtin(slash_cmd, args)
+    end,
+  }
+end
+
 local function user_command(name, def)
   return {
     slash_cmd = '/' .. name,
@@ -145,14 +156,7 @@ M.get_commands = Promise.async(function()
   local user_commands = config_file.get_user_commands(directory):await()
   local custom_commands = slash_registry.list()
   for name, def in pairs(custom_commands) do
-    table.insert(result, {
-      slash_cmd = '/' .. name,
-      desc = def.desc,
-      args = def.args == true,
-      fn = function(args)
-        return M.execute_builtin('/' .. name, args)
-      end,
-    })
+    table.insert(result, custom_command('/' .. name, def))
   end
   if user_commands then
     for name, def in pairs(user_commands) do
@@ -190,24 +194,17 @@ function M.resolve_input(command, run_skill)
   end
   local custom = slash_registry.list()[name]
   if custom then
-    return {
-      slash_cmd = slash_name,
-      desc = custom.desc,
-      args = custom.args,
-      fn = function(actual)
-        return M.execute_builtin(slash_name, actual)
-      end,
-    },
-      args
+    return custom_command(slash_name, custom), args
   end
   local state = require('opencode.state')
-  local connection, directory = state.opencode_server, state.current_cwd or vim.fn.getcwd()
-  local invocation = require('opencode.services.messaging').skill_invocation()
+  local directory = state.current_cwd or vim.fn.getcwd()
+  local invocation = require('opencode.services.messaging').capture_submission()
   local user_commands = config_file.get_user_commands(directory):await()
   if user_commands and user_commands[name] then
     return user_command(name, user_commands[name]), args
   end
-  for _, skill in ipairs(list_skills(connection or state.opencode_server, invocation.target.location)) do
+  local target = invocation.target
+  for _, skill in ipairs(list_skills(target.connection or state.opencode_server, target.location)) do
     if skill.name == name then
       return skill_command(skill, invocation, run_skill), args
     end

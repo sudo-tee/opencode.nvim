@@ -26,23 +26,17 @@ local function consume_sent_attachments(tab_id, submission_context)
 
   context.consume_attachments(submission_context)
   if tab_id then
-    session_tabs.set_context(context.snapshot())
+    session_tabs.set_context(context.get_context())
   end
 end
 
----@class PreparedMessage
----@field params table
----@field submission_context OpencodeContext
----@field selected_model {mode?: string, model?: string, variant?: string}
----@field model_update OpencodeSessionTabModelUpdate
-
----@param observation OpencodeObservation
----@param opts SendMessageOpts
----@param selected OpencodeMessageSelection
----@param submission_context OpencodeContext
----@param params table
----@return PreparedMessage
-local function prepare_message(observation, opts, selected, submission_context, params, target)
+---@param lease OpencodeSessionLease
+---@param prompt string
+local function prepare_message(lease, target, input, prompt)
+  local observation, opts = lease.observation, input.opts
+  local params = context.ChatContext.assemble_message(prompt, input.editor, input.previous, input.context)
+  ---@type OpencodeMessageSelection
+  local selected = vim.tbl_extend('force', {}, lease.selection or input.selected)
   local selected_model =
     { mode = selected.mode or selected.default_mode, model = selected.model, variant = selected.variant }
   if observation.needs_message_defaults then
@@ -57,37 +51,7 @@ local function prepare_message(observation, opts, selected, submission_context, 
   local overrides, model_update = observation:prepare_message(opts, selected)
   params = vim.tbl_extend('force', params, overrides)
   params.system = opts.system or config.default_system_prompt or nil
-
-  return {
-    params = params,
-    submission_context = submission_context,
-    selected_model = selected_model,
-    model_update = model_update,
-  }
-end
-
----@param prepared PreparedMessage
----@return OpencodeSubmission
-local function await_admission(observation, prepared, pending)
-  local response = observation
-    :submit(prepared.params, prepared.selected_model, function(id)
-      optimistic.bind(pending, id)
-    end)
-    :await()
-  if type(response) ~= 'table' or (response.kind ~= 'reply' and response.kind ~= 'accepted') then
-    error('Invalid prompt result from opencode: ' .. vim.inspect(response))
-  end
-  return response
-end
-
----@param response OpencodeSubmission
----@param prompt string
----@param tab_id? string
----@param prepared PreparedMessage
-local function complete_submission(response, prompt, tab_id, prepared)
-  M.after_run(prompt, tab_id, prepared.submission_context)
-  agent_model.apply_message_update(tab_id, prepared.model_update)
-  return response.completion:await()
+  return params, selected_model, model_update
 end
 
 local function owns_session(tab_id, session_id)
@@ -101,30 +65,46 @@ local function owns_session(tab_id, session_id)
   return session and session.id == session_id
 end
 
----@param prompt string
----@param tab_id? string
----@param session_id string
----@param prepared PreparedMessage
-local function submit_message(observation, prompt, tab_id, session_id, prepared, pending)
+local function submit_message(lease, session, target, input, prompt)
+  local observation, tab_id, session_id = lease.observation, target.tab_id, session.id
+  local pending = optimistic.begin(observation, prompt)
+  local prepared, params, selected_model, model_update = pcall(
+    prepare_message,
+    lease,
+    { connection = lease.connection, location = session.location or target.location },
+    input,
+    prompt
+  )
+  if not prepared then
+    optimistic.finish(observation, pending, 'failed')
+    error(params, 0)
+  end
   local owned = owns_session(tab_id, session_id)
   if tab_id and not owned then
     optimistic.finish(observation, pending, 'failed')
     return false
   end
   if owned then
-    consume_sent_attachments(tab_id, prepared.submission_context)
+    consume_sent_attachments(tab_id, input.context)
   end
   session_runtime.update_sent_message_count(tab_id, session_id, 1):await()
-  local admitted, response = pcall(await_admission, observation, prepared, pending)
-  local ok, result = admitted, response
-  if admitted then
-    ---@cast response OpencodeSubmission
-    if owns_session(tab_id, session_id) then
-      ok, result = pcall(complete_submission, response, prompt, tab_id, prepared)
-    else
-      ok, result = pcall(response.completion.await, response.completion)
+  local admitted = false
+  local ok, result = pcall(function()
+    local response = observation
+      :submit(params, selected_model, function(id)
+        optimistic.bind(pending, id)
+      end)
+      :await()
+    if type(response) ~= 'table' or (response.kind ~= 'reply' and response.kind ~= 'accepted') then
+      error('Invalid prompt result from opencode: ' .. vim.inspect(response))
     end
-  end
+    admitted = true
+    if owns_session(tab_id, session_id) then
+      M.after_run(prompt, tab_id, input.context)
+      agent_model.apply_message_update(tab_id, model_update)
+    end
+    return response.completion:await()
+  end)
 
   session_runtime.update_sent_message_count(tab_id, session_id, -1):await()
   optimistic.finish(observation, pending, not ok and (admitted and 'unknown' or 'failed') or nil)
@@ -174,16 +154,16 @@ local function selected_target()
 end
 
 ---@param opts? SendMessageOpts
-local function capture_submission(opts)
+function M.capture_submission(opts)
+  local target = selected_target()
   local send_opts = vim.deepcopy(opts or {})
   send_opts.context = vim.tbl_deep_extend('force', {}, state.current_context_config or {}, send_opts.context or {})
   local submission_context = context.ChatContext.submission_snapshot(send_opts.context)
-  local session = state.active_session
   submission_context.review_comments = vim.tbl_filter(function(comment)
-    return session and comment.session_id == session.id
+    return target.session and comment.session_id == target.session.id
   end, submission_context.review_comments or {})
-  submission_context.automatic_context = {}
   return {
+    target = target,
     opts = send_opts,
     context = submission_context,
     editor = context.ChatContext.capture_message(submission_context, send_opts.context),
@@ -208,30 +188,47 @@ local function acquire_target(target, choices)
     :await()
 end
 
-local function send_message(target, prompt, input, skill)
+local function run_submission(input, prompt, skill)
+  local target = input.target
   local tab_id, session = target.tab_id, target.session
-  if target.connection and state.opencode_server ~= target.connection then
-    return false
-  end
-  local owner = tab_id and session_tabs.get(tab_id)
-  if tab_id and (not owner or (owner.active_session and owner.active_session.id) ~= (session and session.id)) then
-    return false
-  end
+  local connection = state.opencode_server
+  local activate_only = skill
+    and assert(connection, 'Connection is not ready').protocol == 'v2'
+    and not prompt:match('%S')
   if not tab_id and not session then
+    if skill then
+      error('No active session observation')
+    end
     return false
   end
-  local send_opts, submission_context, captured = input.opts, input.context, input.editor
-  local allowed, err_msg = context.check_prompt_guard(captured.files)
-  if not allowed then
-    log.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
+  if target.connection and connection ~= target.connection then
     return false
+  end
+  if activate_only then
+    if
+      (tab_id and tab_id ~= state.active_session_tab)
+      or (session and session.id) ~= (state.active_session and state.active_session.id)
+      or not session_runtime.is_prompting_allowed(input.editor.files)
+    then
+      return false
+    end
+  else
+    local owner = tab_id and session_tabs.get(tab_id)
+    if tab_id and (not owner or (owner.active_session and owner.active_session.id) ~= (session and session.id)) then
+      return false
+    end
+    local allowed, err_msg = context.check_prompt_guard(input.editor.files)
+    if not allowed then
+      log.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
+      return false
+    end
   end
   local lease = acquire_target(target, input.selected)
   if not lease then
     return false
   end
   local observation = lease.observation
-  local function send()
+  local function run()
     local observed = observation:read()
     local session_fact = observed.session
     if
@@ -240,6 +237,9 @@ local function send_message(target, prompt, input, skill)
       or not observed.sync.session
       or observed.sync.session.state ~= 'current'
     then
+      if activate_only then
+        error('Session metadata is not ready')
+      end
       log.notify('Session metadata is not ready', vim.log.levels.WARN)
       return false
     end
@@ -248,6 +248,15 @@ local function send_message(target, prompt, input, skill)
       return false
     end
 
+    if activate_only then
+      local record = resolve_skill(lease, skill, target)
+      if state.session.active_observation() ~= observation then
+        error('Active session changed while loading skill')
+      end
+      return observation:activate_skill(record.id):await()
+    end
+
+    local send_opts = input.opts
     observation:validate_message_options(send_opts, config.default_system_prompt)
     if session and (not tab_id or session_tabs.active_id() == tab_id) and owns_session(nil, session.id) then
       if not skill then
@@ -266,27 +275,10 @@ local function send_message(target, prompt, input, skill)
         prompt = record.content .. (prompt ~= '' and '\n\n' .. prompt or '')
       end
     end
-    local pending = optimistic.begin(observation, prompt)
-    local prepared_ok, prepared = pcall(function()
-      local params = context.ChatContext.assemble_message(prompt, captured, input.previous, submission_context)
-      local selected = vim.tbl_extend('force', {}, lease.selection or input.selected)
-      return prepare_message(
-        observation,
-        send_opts,
-        selected,
-        submission_context,
-        params,
-        { connection = lease.connection, location = session_fact.location or target.location }
-      )
-    end)
-    if not prepared_ok then
-      optimistic.finish(observation, pending, 'failed')
-      error(prepared, 0)
-    end
-    return submit_message(observation, prompt, tab_id, session_fact.id, prepared, pending)
+    return submit_message(lease, session_fact, target, input, prompt)
   end
   ---@type boolean, any
-  local ok, result = pcall(send)
+  local ok, result = pcall(run)
   lease.release()
   if not ok then
     error(result, 0)
@@ -295,68 +287,14 @@ local function send_message(target, prompt, input, skill)
 end
 
 M.send_message = Promise.async(function(prompt, opts)
-  return send_message(selected_target(), prompt, capture_submission(opts))
+  return run_submission(M.capture_submission(opts), prompt)
 end)
-
-local function activate_skill(lease, skill, target)
-  local observation = lease.observation --[[@as OpencodeV2Observation]]
-  local observed = observation:read()
-  local session = observed.session
-  if not session or not observed.sync or not observed.sync.session or observed.sync.session.state ~= 'current' then
-    error('Session metadata is not ready')
-  end
-  if session.parentID and config.child_readonly then
-    return false
-  end
-  local record = resolve_skill(lease, skill, target)
-  if state.session.active_observation() ~= observation then
-    error('Active session changed while loading skill')
-  end
-  return observation:activate_skill(record.id):await()
-end
-
-local function sends_prompt(connection, prompt)
-  return not connection or connection.protocol ~= 'v2' or (prompt and prompt:match('%S')) ~= nil
-end
-
-function M.skill_invocation()
-  return { target = selected_target(), input = capture_submission() }
-end
 
 ---@param skill string|table Name or entry from the invocation target's catalog
 ---@param prompt? string User instructions; omitted or empty activates the skill directly
 --- Resolves after activation or prompt completion; rejects on catalog/activation failure.
 M.run_skill = Promise.async(function(skill, prompt, invocation)
-  invocation = invocation or M.skill_invocation()
-  local target = invocation.target
-  local connection = assert(state.opencode_server, 'Connection is not ready')
-  if not target.tab_id and not target.session then
-    error('No active session observation')
-  end
-  if sends_prompt(connection, prompt) then
-    return send_message(target, prompt or '', invocation.input, skill)
-  end
-  if
-    (target.connection and connection ~= target.connection)
-    or (target.tab_id and target.tab_id ~= state.active_session_tab)
-    or (target.session and target.session.id) ~= (state.active_session and state.active_session.id)
-  then
-    return false
-  end
-  if not session_runtime.is_prompting_allowed(invocation.input.editor.files) then
-    return false
-  end
-  local lease = acquire_target(target, invocation.input.selected)
-  if not lease then
-    return false
-  end
-  ---@type boolean, any
-  local ok, result = pcall(activate_skill, lease, skill, target)
-  lease.release()
-  if not ok then
-    error(result, 0)
-  end
-  return result
+  return run_submission(invocation or M.capture_submission(), prompt or '', skill)
 end)
 
 ---Send a catalog-resolved user command, materializing a draft only when executing it.
@@ -416,12 +354,10 @@ function M.after_run(prompt, tab_id, submission_context)
   if tab_id then
     local runtime = session_tabs.get(tab_id)
     if runtime then
-      local source_context = runtime.context_data or submission_context
-      local runtime_context = source_context and vim.deepcopy(source_context)
-      if runtime_context then
-        runtime.context_data = runtime_context
+      if not runtime.context_data and submission_context then
+        runtime.context_data = vim.deepcopy(submission_context)
       end
-      session_tabs.set_last_sent_context(tab_id, submission_context or runtime_context)
+      session_tabs.set_last_sent_context(tab_id, submission_context or runtime.context_data)
     end
   else
     local context_sent = vim.deepcopy(submission_context or context.get_context())

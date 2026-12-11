@@ -408,7 +408,7 @@ end
 local function prepare_group_switch(replacing_draft)
   group_panel_visible = group_panel_visible or state.ui.is_visible()
   state.ui.set_opening(false)
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
   if state.ui.is_visible() then
     ui.prepare_session_tab_switch()
     ui.hide_visible_windows(state.windows, true)
@@ -438,7 +438,7 @@ local function open(opts)
 
   local initial = session_tabs.ensure_current()
   local selected_id, selected_session = initial.id, initial.active_session
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
 
   state.ui.set_opening(true)
 
@@ -595,8 +595,7 @@ local create_session = Promise.async(function(connection, location, title_or_opt
   end
 end)
 
----Standalone creation historically initializes the initiating tab's UI choices.
----Draft creation instead belongs to its lease and may finish in the background.
+---Apply resolved choices only if the initiating tab still has the selection we read.
 local function current_creation()
   local tab_id, session = state.active_session_tab, state.active_session
   local location, choices = current_location(), agent_model.capture_selection(state)
@@ -976,7 +975,7 @@ M.open_session_in_tab = Promise.async(function(selected_session, directory)
     end
   end
 
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
   if state.ui.is_visible() then
     ui.prepare_session_tab_switch()
     ui.hide_visible_windows(state.windows, true)
@@ -1115,7 +1114,7 @@ M.switch_session_tab = Promise.async(function(tab_id)
     return runtime.active_session
   end
 
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
   if state.ui.is_visible() then
     ui.prepare_session_tab_switch()
     ui.hide_visible_windows(state.windows, true)
@@ -1203,7 +1202,7 @@ function M.close_session_tab(tab_id)
 
   local tabs = session_tabs.list()
   if #tabs == 1 then
-    session_tabs.set_context(context.snapshot())
+    session_tabs.set_context(context.get_context())
     ui.teardown_visible_windows(state.windows)
     session_tabs.remove(runtime)
     state.session.clear_active()
@@ -1218,7 +1217,7 @@ function M.close_session_tab(tab_id)
     end
   end
 
-  session_tabs.set_context(context.snapshot())
+  session_tabs.set_context(context.get_context())
   if state.ui.is_visible() then
     ui.prepare_session_tab_switch()
     ui.hide_visible_windows(state.windows, true)

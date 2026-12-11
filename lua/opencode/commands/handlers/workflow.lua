@@ -61,7 +61,7 @@ end
 ---@param prompt? string
 M.actions.run_skill = Promise.async(function(skill, prompt, invocation)
   local messaging = require('opencode.services.messaging')
-  invocation = invocation or messaging.skill_invocation()
+  invocation = invocation or messaging.capture_submission()
   local target = invocation.target
   if not target.tab_id and not target.session then
     local opened = session_runtime.open_skill_target():await()

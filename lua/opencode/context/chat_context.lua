@@ -222,10 +222,9 @@ local function capture_diagnostics(diagnostics, range)
 end
 
 ---@param cursor_data table
----@param get_current_buf fun(): integer|nil Function to get current buffer
+---@param buf integer
 ---@return table
-local function capture_cursor_data(cursor_data, get_current_buf)
-  local buf = (get_current_buf() or 0) --[[@as integer]]
+local function capture_cursor_data(cursor_data, buf)
   local lang = util.get_markdown_language(vim.api.nvim_buf_get_name(buf))
   return {
     text = vim.json.encode({
@@ -675,14 +674,13 @@ end
 
 ---@param data OpencodeContext
 ---@param context_config? OpencodeContextConfig
----@return {path:string, normalized:string, explicit:boolean, part?:table}[]
+---@return {path:string, explicit:boolean, normalized?:string, part?:table}[]
 function M.file_candidates(data, context_config)
   local candidates, seen = {}, {}
   local function add(path, explicit)
     if not seen[path] then
       seen[path] = true
-      local normalized = vim.fn.resolve(vim.fn.fnamemodify(path, ':p'))
-      candidates[#candidates + 1] = { path = path, normalized = normalized, explicit = explicit }
+      candidates[#candidates + 1] = { path = path, explicit = explicit }
     end
   end
   for _, path in ipairs(data.mentioned_files or {}) do
@@ -713,9 +711,8 @@ end
 ---@param range? {start:integer,stop:integer}
 function M.capture_message(context_data, context_config, range)
   local buf, win = base_context.get_current_buf()
-  local candidates = M.file_candidates(context_data, context_config)
   local captured = {
-    files = candidates,
+    files = M.file_candidates(context_data, context_config),
     agents = context_data.mentioned_subagents or {},
     selections = {},
     automatic = {},
@@ -727,10 +724,13 @@ function M.capture_message(context_data, context_config, range)
   }
   -- Guards see every attached spelling; the request needs only one part per resolved file.
   local attached = {}
-  for _, file in ipairs(candidates) do
-    if not attached[file.normalized] and (file.explicit or (buf and not context_data.current_file.sent_at)) then
-      file.part = capture_file(file.path)
-      attached[file.normalized] = true
+  for _, file in ipairs(captured.files) do
+    if file.explicit or (buf and not context_data.current_file.sent_at) then
+      local path = vim.fn.resolve(vim.fn.fnamemodify(file.path, ':p'))
+      if not attached[path] then
+        file.normalized, file.part = path, capture_file(file.path)
+        attached[path] = true
+      end
     end
   end
   for _, comment in ipairs(captured.review_comments) do
@@ -784,9 +784,7 @@ function M.capture_message(context_data, context_config, range)
   end
   local cursor = base_context.get_current_cursor_data(buf, win, context_config)
   if cursor then
-    local part = capture_cursor_data(cursor, function()
-      return buf
-    end)
+    local part = capture_cursor_data(cursor, buf)
     automatic_context[#automatic_context + 1] = { key = 'cursor_data', part = part, present = true, cleared = part }
   end
   if base_context.is_context_enabled('git_diff', context_config) then

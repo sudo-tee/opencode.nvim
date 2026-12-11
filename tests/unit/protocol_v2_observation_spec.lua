@@ -1144,7 +1144,7 @@ describe('V2 protocol editor-context attachments', function()
     assert.equals('future text', formatter.format_part(entry.content[5], entry, true).lines[2])
   end)
 
-  it('renders an attachment with an unknown editor context type as plain text', function()
+  it('shows a corrupt attachment by name and keeps the remaining history readable', function()
     local observed = observation('ses-target')
     observation_module.ingest_snapshot(observed, {
       {
@@ -1153,16 +1153,24 @@ describe('V2 protocol editor-context attachments', function()
         time = { created = 100 },
         text = 'x',
         files = {
+          { data = '!', mime = 'text/plain', source = { type = 'inline' }, name = 'editor-context:2foo:test' },
           { data = 'YQ==', mime = 'text/plain', source = { type = 'inline' }, name = 'editor-context:bogus' },
         },
         agents = {},
         skills = {},
       },
+      { id = 'msg-next', type = 'user', time = { created = 101 }, text = 'next message' },
     })
 
-    local entry = observed:read().entries_by_id['msg-user']
-    assert.equals('current', observed:read().sync.messages.state)
-    local output = require('opencode.ui.formatter').format_part(entry.content[2], entry, true)
+    local state = observed:read()
+    assert.equals('current', state.sync.messages.state)
+    assert.equals('next message', state.entries_by_id['msg-next'].content[1].text)
+    local entry = state.entries_by_id['msg-user']
+    local formatter = require('opencode.ui.formatter')
+    local diagnostic = formatter.format_part(entry.content[2], entry, false)
+    assert.equals('editor-context:2foo:test', diagnostic.lines[1])
+    assert.equals('Cannot decode attachment: invalid base64', diagnostic.lines[2])
+    local output = formatter.format_part(entry.content[3], entry, true)
     assert.same('bogus', output.lines[1])
     assert.same('a', output.lines[2])
   end)

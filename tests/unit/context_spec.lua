@@ -365,8 +365,8 @@ describe('format_message', function()
     assert.same({ start_byte = 16, end_byte = 23 }, input.agents[1].mention)
   end)
 
-  it('uses one normalized guard candidate for attached and current files', function()
-    mock_context.mentioned_files = { '/tmp/foo.lua', '/tmp/./foo.lua' }
+  it('checks each distinct attached path spelling and the current file', function()
+    mock_context.mentioned_files = { '/tmp/foo.lua', '/tmp/foo.lua', '/tmp/./foo.lua' }
     mock_context.current_file = {
       path = '/tmp/current.lua',
       name = 'current.lua',
@@ -383,7 +383,7 @@ describe('format_message', function()
     local allowed = require('opencode.ui.prompt_guard_indicator').get_status()
     config.values.prompt_guard = previous
     assert.is_false(allowed)
-    assert.same({ vim.fn.resolve('/tmp/foo.lua'), vim.fn.resolve('/tmp/current.lua') }, received)
+    assert.same({ '/tmp/foo.lua', '/tmp/./foo.lua', '/tmp/current.lua' }, received)
   end)
 
   it('captures the video MIME type for mentioned MP4 files', function()

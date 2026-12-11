@@ -679,9 +679,9 @@ end
 function M.file_candidates(data, context_config)
   local candidates, seen = {}, {}
   local function add(path, explicit)
-    local normalized = vim.fn.resolve(vim.fn.fnamemodify(path, ':p'))
-    if not seen[normalized] then
-      seen[normalized] = true
+    if not seen[path] then
+      seen[path] = true
+      local normalized = vim.fn.resolve(vim.fn.fnamemodify(path, ':p'))
       candidates[#candidates + 1] = { path = path, normalized = normalized, explicit = explicit }
     end
   end
@@ -725,9 +725,12 @@ function M.capture_message(context_data, context_config, range)
     session_id = state.active_session and state.active_session.id,
     connection = state.opencode_server,
   }
+  -- Guards see every attached spelling; the request needs only one part per resolved file.
+  local attached = {}
   for _, file in ipairs(candidates) do
-    if file.explicit or (buf and context_data.current_file and not context_data.current_file.sent_at) then
+    if not attached[file.normalized] and (file.explicit or (buf and not context_data.current_file.sent_at)) then
       file.part = capture_file(file.path)
+      attached[file.normalized] = true
     end
   end
   for _, comment in ipairs(captured.review_comments) do

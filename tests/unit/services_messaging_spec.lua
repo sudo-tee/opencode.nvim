@@ -49,6 +49,35 @@ describe('opencode.services.messaging', function()
     send:revert()
   end)
 
+  it('denies V2 activation when only the current file trips the context bar guard', function()
+    state.session.set_active({ id = 'sess-skill' })
+    connection.protocol = 'v2'
+    local path = vim.fn.getcwd() .. '/Makefile'
+    local saved, previous_guard = context.snapshot(), config.values.prompt_guard
+    context.restore({ mentioned_files = {}, current_file = { path = path } })
+    local calls = {}
+    config.values.prompt_guard = function(paths)
+      calls[#calls + 1] = paths
+      return not vim.tbl_contains(paths, vim.fn.resolve(path))
+    end
+    local activations = 0
+    connection.operations.list_skills = function()
+      return Promise.new():resolve({ { id = 'review', name = 'review' } })
+    end
+    state.session.active_observation().activate_skill = function()
+      activations = activations + 1
+      return Promise.new():resolve(true)
+    end
+    local indicator = require('opencode.ui.prompt_guard_indicator').get_status()
+    local activated = messaging.run_skill('review'):wait()
+    config.values.prompt_guard = previous_guard
+    context.restore(saved)
+    assert.is_false(indicator)
+    assert.is_false(activated)
+    assert.equals(0, activations)
+    assert.same({ { vim.fn.resolve(path) }, { vim.fn.resolve(path) } }, calls)
+  end)
+
   it('uses a native attachment for V2 skill selection with user instructions', function()
     state.session.set_active({ id = 'sess-skill' })
     connection.protocol = 'v2'
@@ -124,6 +153,17 @@ describe('opencode.services.messaging', function()
       config.values.prompt_guard = previous_guard
     end)
 
+    it('refreshes the active tab after a skill without changing the submitted file', function()
+      local running = workflow.submit_input_prompt()
+      local path = vim.fn.getcwd() .. '/README.md'
+      state.ui.set_current_code_buf(vim.fn.bufadd(path))
+      catalog:resolve({ { name = 'review-probe', id = 'selected-skill' } })
+      running:wait()
+      assert.same({ { 'target-A', 'inspect', 'Makefile' } }, submissions)
+      assert.equals(path, context.get_context().current_file.path)
+      assert.equals(path, first.context_data.current_file.path)
+    end)
+
     for _, entry in ipairs({ 'Return', 'workflow' }) do
       it('keeps ' .. entry .. ' on the original session after a tab switch', function()
         local opening = Promise.new()
@@ -141,8 +181,96 @@ describe('opencode.services.messaging', function()
         assert.equals(other.id, session_tabs.active_id())
       end)
     end
+    it('keeps a denied activation in the original draft without creating a session', function()
+      state.session.set_active(nil)
+      local creates = 0
+      connection.operations.create_session = function()
+        creates = creates + 1
+        return Promise.new():resolve({ id = 'unexpected' })
+      end
+      config.values.prompt_guard = function()
+        return false
+      end
+      vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { '/review-probe' })
+      local running = workflow.submit_input_prompt()
+      catalog:resolve({ { name = 'review-probe', id = 'selected-skill' } })
+      assert.is_false(running:wait())
+      assert.equals(0, creates)
+      assert.same({ '/review-probe' }, vim.api.nvim_buf_get_lines(input_buf, 0, -1, false))
+    end)
+
+    it('restores slash input when its catalog read fails before dispatch', function()
+      local pending = Promise.new()
+      user_commands.returns(pending)
+      local running = workflow.submit_input_prompt()
+      pending:reject('catalog offline')
+      local ok, err = pcall(function()
+        running:wait()
+      end)
+      assert.is_false(ok)
+      assert.matches('catalog offline', tostring(err))
+      assert.same({ '/review-probe inspect' }, vim.api.nvim_buf_get_lines(input_buf, 0, -1, false))
+      assert.same({}, submissions)
+    end)
+
+    it('restores ordinary input denied by the prompt guard', function()
+      config.values.prompt_guard = function()
+        return false
+      end
+      local lines = { 'check', 'the draft' }
+      vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, lines)
+      workflow.submit_input_prompt():wait()
+      assert.is_true(vim.wait(1000, function()
+        return vim.deep_equal(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), lines)
+      end))
+      assert.same(lines, state.input_content)
+      assert.same({}, submissions)
+    end)
+
+    it('leaves the input clear when a submitted skill loses its completion', function()
+      local submitted
+      connection:observe(first.active_session).submit = function(_, params)
+        submitted = params.text
+        return Promise.new():resolve({ kind = 'accepted', completion = Promise.new():reject('admission_unknown') })
+      end
+      local running = workflow.submit_input_prompt()
+      catalog:resolve({ { name = 'review-probe', id = 'selected-skill' } })
+      running:wait()
+      assert.equals('inspect', submitted)
+      assert.same({ '' }, vim.api.nvim_buf_get_lines(input_buf, 0, -1, false))
+    end)
+
+    for _, change in ipairs({ 'none', 'edit', 'park' }) do
+      it('keeps the original slash input on failed draft creation: ' .. change, function()
+        state.session.set_active(nil)
+        connection.operations.create_session = function()
+          return Promise.new():reject('create failed')
+        end
+        local lines = { '/review-probe  inspect', 'this file  ' }
+        vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, lines)
+        local running = workflow.submit_input_prompt()
+        if change == 'edit' then
+          vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { 'next prompt' })
+        elseif change == 'park' then
+          session_tabs.activate(other)
+        end
+        catalog:resolve({ { name = 'review-probe', id = 'selected-skill' } })
+        assert.is_false(running:wait())
+        if change == 'park' then
+          assert.same(lines, first.input_content)
+          assert.same({}, state.input_content)
+        else
+          assert.same(
+            change == 'edit' and { 'next prompt' } or lines,
+            vim.api.nvim_buf_get_lines(input_buf, 0, -1, false)
+          )
+        end
+      end)
+    end
+
     for _, change in ipairs({ 'close', 'rebind' }) do
       it('does not submit to a target invalidated by ' .. change, function()
+        local notify = stub(require('opencode.log'), 'notify')
         local running = workflow.submit_input_prompt()
         if change == 'close' then
           session_tabs.remove(first)
@@ -151,6 +279,10 @@ describe('opencode.services.messaging', function()
         end
         catalog:resolve({ { name = 'review-probe', id = 'selected-skill' } })
         assert.is_false(running:wait())
+        local warning = notify.calls[#notify.calls]
+        notify:revert()
+        assert.matches('not sent', warning and warning.vals[1] or '')
+        assert.same({ '' }, vim.api.nvim_buf_get_lines(input_buf, 0, -1, false))
         assert.equals(1, skill_calls)
         assert.same({}, guard_calls)
         assert.same({}, submissions)
@@ -834,9 +966,10 @@ describe('opencode.services.messaging', function()
     state.session.set_active(original_session)
   end)
 
-  it('returns false and keeps the prompt when the draft session cannot be created', function()
+  it('does not copy a programmatic prompt into the input when draft creation fails', function()
     local buf = vim.api.nvim_create_buf(false, true)
     state.ui.set_windows({ input_buf = buf })
+    state.ui.set_input_content({ 'unfinished' })
     state.session.set_active(nil)
     local tab = session_tabs.ensure_current()
 
@@ -844,7 +977,7 @@ describe('opencode.services.messaging', function()
     local create = stub(session_runtime, 'create_detached_session').returns(Promise.new():reject('create failed'))
     local sent = messaging.send_message('hello world'):wait()
     assert.is_false(sent)
-    assert.same({ 'hello world' }, state.input_content)
+    assert.same({ 'unfinished' }, state.input_content)
     create:revert()
     session_tabs.reset()
   end)
@@ -1565,7 +1698,7 @@ describe('opencode.services.messaging', function()
     local checks, submissions = {}, 0
     config.values.prompt_guard = function(paths)
       checks[#checks + 1] = paths
-      return false
+      return not vim.tbl_contains(paths, '/tmp/denied.lua')
     end
     state.session.active_observation().submit = function()
       submissions = submissions + 1
@@ -1580,7 +1713,7 @@ describe('opencode.services.messaging', function()
     assert.is_false(result)
     assert.is_true(current_file_enabled)
     assert.equals(0, submissions)
-    assert.same({ { vim.fn.resolve('/tmp/denied.lua') } }, checks)
+    assert.same({ { '/tmp/denied.lua' } }, checks)
     assert.same({ '/tmp/denied.lua' }, remaining)
   end)
 

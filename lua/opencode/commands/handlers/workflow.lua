@@ -337,9 +337,16 @@ M.actions.submit_input_prompt = Promise.async(function()
     ui.render_output()
   end
 
-  local input_content = input_window.take_input()
+  local input_content, restore_unsent = input_window.take_input()
   if not input_content or input_content == '' then
     return
+  end
+  ---@cast restore_unsent fun()
+  local function on_result(result)
+    if result == false then
+      restore_unsent()
+    end
+    return result
   end
 
   if input_content:match('^!') then
@@ -349,14 +356,25 @@ M.actions.submit_input_prompt = Promise.async(function()
 
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
   if input_content:match('^' .. key) then
-    local command, args = require('opencode.commands.slash').resolve_input(input_content, M.actions.run_skill)
+    local resolved, command, args = pcall(
+      require('opencode.commands.slash').resolve_input,
+      input_content,
+      function(skill, prompt, invocation)
+        return M.actions.run_skill(skill, prompt, invocation):and_then(on_result)
+      end
+    )
+    if not resolved then
+      -- Resolution failed before any command could submit the input.
+      restore_unsent()
+      error(command, 0)
+    end
     if command then
       return command.fn(args)
     end
     return
   end
 
-  require('opencode.services.messaging').send_message(input_content):catch(function(err)
+  require('opencode.services.messaging').send_message(input_content):and_then(on_result):catch(function(err)
     require('opencode.log').notify('Error sending message: ' .. vim.inspect(err), vim.log.levels.ERROR)
   end)
   if config.ui.input.auto_hide and not input_window.is_hidden() then

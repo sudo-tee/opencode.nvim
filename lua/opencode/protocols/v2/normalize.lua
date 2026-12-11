@@ -744,6 +744,32 @@ local function mapped_idle(_, info)
   return nil
 end
 
+local function mapped_editor_context(file, context_name, source_name)
+  editor_context_file_shape:parse(file, 'V2 observation: invalid editor context attachment')
+  local ok, text = pcall(vim.base64.decode, file.data)
+  if not ok then
+    return {
+      kind = 'editor_context',
+      synthetic = true,
+      ignored = file.ignored,
+      source = { kind = 'attachment', file_name = file.name },
+      text = 'Cannot decode attachment: invalid base64',
+    }
+  end
+  local context_entry, decode_err = shared_decode_editor_context(
+    context_name,
+    text,
+    file.name,
+    true,
+    file.ignored,
+    source_name ~= '' and source_name or nil
+  )
+  v.expect(not decode_err, 'V2 observation: ' .. tostring(decode_err))
+  v.expect(context_entry ~= nil, 'V2 observation: invalid ' .. tostring(context_name) .. ' editor context attachment')
+  ---@cast context_entry table
+  return context_entry
+end
+
 local function append_user_file(entry, file, index, text)
   shape(file, {}, 'invalid file attachment')
   local source_kind, source_name
@@ -756,20 +782,7 @@ local function append_user_file(entry, file, index, text)
   if not context_name then
     part = mapped_file(file, text)
   else
-    -- Editor-context attachments are mapped to the same contract as V1 synthetic parts.
-    editor_context_file_shape:parse(file, 'V2 observation: invalid editor context attachment')
-    local context_entry, decode_err = shared_decode_editor_context(
-      context_name,
-      vim.base64.decode(file.data),
-      file.name,
-      true,
-      file.ignored,
-      source_name ~= '' and source_name or nil
-    )
-    v.expect(not decode_err, 'V2 observation: ' .. tostring(decode_err))
-    v.expect(context_entry ~= nil, 'V2 observation: invalid ' .. tostring(context_name) .. ' editor context attachment')
-    ---@cast context_entry table
-    part = context_entry
+    part = mapped_editor_context(file, context_name, source_name)
   end
   part.id = synthetic_id(entry.id, 'file', index)
   entry.content[#entry.content + 1] = part

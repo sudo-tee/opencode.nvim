@@ -1,22 +1,9 @@
 local M = {}
 
-local config = require('opencode.config')
-local util = require('opencode.util')
 local icons = require('opencode.ui.icons')
 local context = require('opencode.context')
 
----Get the current prompt guard status
----@return boolean allowed
----@return string|nil error_message
-function M.get_status()
-  local candidates = context.ChatContext.file_candidates(context.get_context())
-  return util.check_prompt_allowed(
-    config.prompt_guard,
-    vim.tbl_map(function(file)
-      return file.normalized
-    end, candidates)
-  )
-end
+M.get_status = context.check_prompt_guard
 
 ---Check if guard will deny prompts
 ---@return boolean denied

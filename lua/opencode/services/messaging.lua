@@ -12,10 +12,6 @@ local optimistic = require('opencode.state.optimistic')
 
 local M = {}
 
----changedtick covers native completion, which does not fire TextChangedI while the popup is visible.
----@type table<string, {tick: integer?}>
-local input_attempts = {}
-
 ---@param tab_id? string
 ---@param submission_context OpencodeContext
 local function consume_sent_attachments(tab_id, submission_context)
@@ -143,22 +139,6 @@ local function submit_message(observation, prompt, tab_id, session_id, prepared,
   return result
 end
 
----The active tab's buffer and store are the authority; writing the parked runtime alone is overwritten by the next sync.
----@param tab_id string
----@param prompt string
-local function restore_prompt(tab_id, prompt)
-  local lines = vim.split(prompt, '\n', { plain = true })
-  if session_tabs.active_id() == tab_id then
-    state.ui.set_input_content(lines)
-    require('opencode.ui.input_window').set_content(lines)
-    return
-  end
-  local runtime = session_tabs.get(tab_id)
-  if runtime then
-    runtime.input_content = lines
-  end
-end
-
 local function resolve_skill(lease, skill, target)
   local connection = lease.connection
   local location = lease.observation:read().session.location or target.location
@@ -240,37 +220,14 @@ local function send_message(target, prompt, input, skill)
   if not tab_id and not session then
     return false
   end
-  local windows = owner and owner.windows or state.windows
-  local attempt
-  if not session and tab_id and not skill then
-    attempt = { tick = windows and windows.input_buf and state.ui.get_buffer_changedtick(windows.input_buf) }
-    input_attempts[tab_id] = attempt
-  end
   local send_opts, submission_context, captured = input.opts, input.context, input.editor
-  local allowed, err_msg = util.check_prompt_allowed(
-    config.prompt_guard,
-    vim.tbl_map(function(file)
-      return file.normalized
-    end, captured.files)
-  )
+  local allowed, err_msg = context.check_prompt_guard(captured.files)
   if not allowed then
     log.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
     return false
   end
   local lease = acquire_target(target, input.selected)
   if not lease then
-    if attempt and tab_id then
-      local buf = windows and windows.input_buf
-      local current_tick = buf and state.ui.get_buffer_changedtick(buf)
-      if
-        input_attempts[tab_id] == attempt
-        and session_tabs.get(tab_id)
-        and current_tick
-        and current_tick == attempt.tick
-      then
-        restore_prompt(tab_id, prompt)
-      end
-    end
     return false
   end
   local observation = lease.observation
@@ -292,11 +249,13 @@ local function send_message(target, prompt, input, skill)
     end
 
     observation:validate_message_options(send_opts, config.default_system_prompt)
-    if session and not skill and owns_session(nil, session.id) then
-      state.context.set_current_context_config(send_opts.context)
+    if session and (not tab_id or session_tabs.active_id() == tab_id) and owns_session(nil, session.id) then
+      if not skill then
+        state.context.set_current_context_config(send_opts.context)
+      end
       context.load()
       if tab_id then
-        session_tabs.set_context(context.snapshot())
+        session_tabs.set_context(context.get_context())
       end
     end
     if skill then
@@ -349,9 +308,6 @@ local function activate_skill(lease, skill, target)
   if session.parentID and config.child_readonly then
     return false
   end
-  if not session_runtime.is_prompting_allowed() then
-    return false
-  end
   local record = resolve_skill(lease, skill, target)
   if state.session.active_observation() ~= observation then
     error('Active session changed while loading skill')
@@ -385,6 +341,9 @@ M.run_skill = Promise.async(function(skill, prompt, invocation)
     or (target.tab_id and target.tab_id ~= state.active_session_tab)
     or (target.session and target.session.id) ~= (state.active_session and state.active_session.id)
   then
+    return false
+  end
+  if not session_runtime.is_prompting_allowed(invocation.input.editor.files) then
     return false
   end
   local lease = acquire_target(target, invocation.input.selected)

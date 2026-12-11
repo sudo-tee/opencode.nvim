@@ -361,9 +361,9 @@ M.open_if_closed = Promise.async(function(opts)
   end
 end)
 
-M.is_prompting_allowed = function()
-  local mentioned_files = context.get_context().mentioned_files or {}
-  local allowed, err_msg = util.check_prompt_allowed(config.prompt_guard, mentioned_files)
+---@param candidates? {path:string}[]
+M.is_prompting_allowed = function(candidates)
+  local allowed, err_msg = context.check_prompt_guard(candidates)
   if not allowed then
     vim.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
   end

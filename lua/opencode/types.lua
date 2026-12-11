@@ -464,7 +464,7 @@
 ---@field context OpencodeContextConfig
 ---@field logging OpencodeLoggingConfig
 ---@field debug OpencodeDebugConfig
----@field prompt_guard? fun(mentioned_files: string[]): boolean
+---@field prompt_guard? fun(file_paths: string[]): boolean
 ---@field child_readonly boolean
 ---@field hooks OpencodeHooks
 ---@field quick_chat OpencodeQuickChatConfig

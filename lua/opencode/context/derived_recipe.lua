@@ -98,7 +98,7 @@ function M.setup(opencode)
   vim.api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI', 'DiagnosticChanged' }, {
     group = group,
     callback = function(args)
-      if args.buf == (state.current_code_buf or vim.api.nvim_get_current_buf()) then
+      if args.buf == state.current_code_buf then
         opencode.refresh_context()
       end
     end,

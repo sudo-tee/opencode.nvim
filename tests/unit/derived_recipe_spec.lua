@@ -101,14 +101,22 @@ describe('Derived context recipe', function()
 
   it('refreshes only for diagnostics on the editor target', function()
     local background_buf = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_name(background_buf, vim.fn.tempname() .. '.lua')
-    vim.bo[background_buf].buftype = ''
-    vim.api.nvim_exec_autocmds('DiagnosticChanged', { group = group, buffer = background_buf })
+    local ns = vim.api.nvim_create_namespace('derived-redraw-target')
+    local diagnostic = { lnum = 0, col = 0, message = 'check redraw target' }
+    local previous_code_buf = state.current_code_buf
+    state.ui.set_current_code_buf(nil)
+    vim.diagnostic.set(ns, buf, { diagnostic })
+    local unbound_redraws = redraws
+    state.ui.set_current_code_buf(buf)
+    vim.diagnostic.set(ns, background_buf, { diagnostic })
     local background_redraws = redraws
-    vim.api.nvim_exec_autocmds('DiagnosticChanged', { group = group, buffer = buf })
+    vim.diagnostic.reset(ns, buf)
+    local target_redraws = redraws
+    state.ui.set_current_code_buf(previous_code_buf)
     vim.api.nvim_buf_delete(background_buf, { force = true })
+    assert.equals(0, unbound_redraws)
     assert.equals(0, background_redraws)
-    assert.equals(1, redraws)
+    assert.equals(1, target_redraws)
   end)
 
   it('does not restrict diagnostics to selections waiting in the chat', function()

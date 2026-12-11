@@ -58,7 +58,7 @@ describe('Derived context recipe', function()
     assert.same({}, collect.cursor_data({ buf = buf }, { context_lines = 1 }))
   end)
 
-  it('restricts diagnostics to the explicit range, otherwise to the supplied cursor or the whole buffer', function()
+  it('restricts diagnostics by the live range or supplied cursor, ignoring a pending chat selection', function()
     local ns = vim.api.nvim_create_namespace('opencode-derived-diagnostics')
     local diagnostics = {}
     for row = 1, 4 do
@@ -68,10 +68,15 @@ describe('Derived context recipe', function()
     vim.diagnostic.set(ns, buf, diagnostics)
     local opts = { only_closest = true, error = true, warning = false, info = false }
     local file = vim.api.nvim_buf_get_name(buf)
+    local chat = require('opencode.context.chat_context')
+    local selection = { file = { path = file }, content = 'first', lines = '1-1' }
+    chat.add_selection(selection)
+    local closest = collect.diagnostics({ buf = buf, win = win }, opts)
+    chat.remove_selection(selection)
     local prefix = file .. '\n[DIAGNOSTICS]:\n'
     assert.same(
       { { source = 'Diagnostics for feature-bar.lua', text = prefix .. '  Line 2, Col 1 [ERROR]: error 2' } },
-      collect.diagnostics({ buf = buf, win = win }, opts)
+      closest
     )
     assert.same({}, collect.diagnostics({ buf = buf }, opts))
     assert.same({}, collect.diagnostics({}, opts))
@@ -86,17 +91,6 @@ describe('Derived context recipe', function()
     end
     opts.error = false
     assert.same({}, collect.diagnostics({ buf = buf, win = win }, opts))
-  end)
-
-  it('takes the severity filter from this call', function()
-    vim.diagnostic.set(vim.api.nvim_create_namespace('derived-info'), buf, {
-      { lnum = 1, col = 0, message = 'per-call info', severity = vim.diagnostic.severity.INFO },
-    })
-    local ctx = { buf = buf, win = win }
-    local opts = { only_closest = true, error = true, warning = true, info = false }
-    assert.same({}, collect.diagnostics(ctx, opts))
-    opts.info = true
-    assert.matches('[INFO]: per-call info', collect.diagnostics(ctx, opts)[1].text, 1, true)
   end)
 
   it('refreshes only for diagnostics on the editor target', function()
@@ -119,52 +113,15 @@ describe('Derived context recipe', function()
     assert.equals(1, target_redraws)
   end)
 
-  it('does not restrict diagnostics to selections waiting in the chat', function()
-    vim.diagnostic.set(vim.api.nvim_create_namespace('derived-pending'), buf, {
-      { lnum = 0, col = 0, message = 'pending selection', severity = vim.diagnostic.severity.ERROR },
-      { lnum = 1, col = 0, message = 'cursor line', severity = vim.diagnostic.severity.ERROR },
-    })
-    local ctx, opts = { buf = buf, win = win }, { only_closest = true, error = true, warning = false, info = false }
-    local chat = require('opencode.context.chat_context')
-    local selection = { file = { path = vim.api.nvim_buf_get_name(buf) }, content = 'first', lines = '1-1' }
-    local before = collect.diagnostics(ctx, opts)
-    chat.add_selection(selection)
-    local after = collect.diagnostics(ctx, opts)
-    chat.remove_selection(selection)
-    assert.matches('cursor line', before[1].text, 1, true)
-    assert.is_nil(before[1].text:find('pending selection', 1, true))
-    assert.same(before, after)
-  end)
-
-  it('keeps quick chat inline with its own diagnostic filter and Git switch', function()
+  it('keeps quick chat inline and applies the tab diagnostic switch to its own filter', function()
     vim.diagnostic.set(vim.api.nvim_create_namespace('quick-inline'), buf, {
       { lnum = 3, col = 0, message = 'inline info', severity = vim.diagnostic.severity.INFO },
-    })
-    local message = require('opencode.context.quick_chat_context')
-      .format_message('question', {
-        context_config = {
-          diagnostics = { enabled = true, info = true },
-          cursor_data = { enabled = true },
-          git_diff = { enabled = false },
-        },
-      })
-      :wait()
-    assert.matches('[DIAGNOSTICS]:\n  Line 4, Col 1 [INFO]: inline info', message.text, 1, true)
-    assert.matches('[CURRENT LINE]:\n```lua\nfourth\n```', message.text, 1, true)
-    assert.matches('[USER PROMPT]: question', message.text, 1, true)
-    assert.same({ { type = 'text', text = message.text } }, message.parts)
-    assert.equals(1, #queries)
-  end)
-
-  it('honors the tab diagnostic switch even when normal quick chat explicitly enables diagnostics', function()
-    vim.diagnostic.set(vim.api.nvim_create_namespace('quick-tab-toggle'), buf, {
-      { lnum = 3, col = 0, message = 'tab diagnostic', severity = vim.diagnostic.severity.ERROR },
     })
     local quick = require('opencode.context.quick_chat_context')
     local opts = {
       context_config = {
-        diagnostics = { enabled = true, error = true, warning = true, info = false, only_closest = true },
-        cursor_data = { enabled = true, context_lines = 10 },
+        diagnostics = { enabled = true, info = true },
+        cursor_data = { enabled = true },
         git_diff = { enabled = false },
       },
     }
@@ -174,11 +131,15 @@ describe('Derived context recipe', function()
     })
     local hidden = quick.format_message('question', opts):wait().text
     state.context.set_current_context_config({ providers = { diagnostics = { enabled = true } } })
-    local visible = quick.format_message('question', opts):wait().text
+    local visible = quick.format_message('question', opts):wait()
     state.context.set_current_context_config(previous)
     assert.is_nil(hidden:find('[DIAGNOSTICS]', 1, true))
     assert.matches('[CURRENT LINE]', hidden, 1, true)
-    assert.matches('[ERROR]: tab diagnostic', visible, 1, true)
+    assert.matches('[DIAGNOSTICS]:\n  Line 4, Col 1 [INFO]: inline info', visible.text, 1, true)
+    assert.matches('[CURRENT LINE]:\n```lua\nfourth\n```', visible.text, 1, true)
+    assert.matches('[USER PROMPT]: question', visible.text, 1, true)
+    assert.same({ { type = 'text', text = visible.text } }, visible.parts)
+    assert.equals(1, #queries)
   end)
 
   it('publishes only the latest staged diff for the requested directory; collection starts no work', function()

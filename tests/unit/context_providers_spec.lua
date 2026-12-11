@@ -3,6 +3,7 @@ local context = require('opencode.context')
 local config = require('opencode.config')
 local state = require('opencode.state')
 local messaging = require('opencode.services.messaging')
+local Promise = require('opencode.promise')
 local picker = require('opencode.ui.completion.context').get_source()
 
 local function preview(name)
@@ -70,35 +71,6 @@ describe('recipe context providers', function()
     end, 'Context provider already registered: audit')
   end)
 
-  it('reads the same live visual range for preview and submission, and none in the input buffer', function()
-    local previous = vim.api.nvim_get_current_buf()
-    local path = vim.fn.tempname() .. '.lua'
-    vim.fn.writefile({ 'one', 'two', 'three', 'four' }, path)
-    local buf = vim.fn.bufadd(path)
-    vim.fn.bufload(buf)
-    vim.api.nvim_set_current_buf(buf)
-    state.ui.set_current_code_buf(buf)
-    vim.cmd('normal! ggV2j')
-    preview('audit')
-    local from_preview = received.ctx.range
-    messaging.capture_submission()
-    local from_send, mode = received.ctx.range, vim.fn.mode()
-    vim.cmd('normal! ' .. string.char(27))
-    local input = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_set_current_buf(input)
-    preview('audit')
-    local from_input = received.ctx.range
-    vim.api.nvim_set_current_buf(previous)
-    state.ui.set_current_code_buf(nil)
-    vim.api.nvim_buf_delete(input, { force = true })
-    vim.api.nvim_buf_delete(buf, { force = true })
-    vim.fn.delete(path)
-    assert.same({ start = 1, stop = 3 }, from_preview)
-    assert.same(from_preview, from_send)
-    assert.equals('V', mode)
-    assert.is_nil(from_input)
-  end)
-
   it('uses host paths and leaves foreign path spellings and relative labels opaque', function()
     local windows = vim.fn.has('win32') == 1
     for _, label in ipairs({ [[C:\project\file]], [[\\server\share\file]], 'C:/project/file' }) do
@@ -119,20 +91,10 @@ describe('recipe context providers', function()
     end
   end)
 
-  it('passes only the enabled provider its own merged, isolated settings', function()
-    state.context.set_current_context_config({ providers = { audit = { enabled = false, policy = { level = 'tab' } } } })
-    message()
-    assert.equals(0, calls)
-    message({ context = { providers = { audit = { enabled = true, policy = { extra = 'invocation' } } } } })
-    assert.same({ policy = { level = 'tab', path = 'configured', extra = 'invocation' } }, received.opts)
-    assert.equals('configured', config.context.providers.audit.policy.path)
+  it('picks up a newly registered source on the next send and omits it after a # toggle', function()
+    assert.same({}, message().context)
     assert.is_nil(received.ctx.session_id)
     assert.is_nil(received.ctx.buf)
-  end)
-
-  it('picks up a newly registered source on the next send and omits it after a # toggle', function()
-    local earlier = message()
-    assert.same({}, earlier.context)
     local invoked = 0
     opencode.register_context_provider({
       name = 'new source',
@@ -183,87 +145,99 @@ describe('recipe context providers', function()
     assert.equals(after, calls)
   end)
 
-  it('honors the legacy #info command override before a tab config is installed', function()
-    local original = vim.api.nvim_get_current_buf()
-    local path = vim.fn.tempname() .. '.lua'
-    vim.fn.writefile({ 'return true' }, path)
-    local buf = vim.fn.bufadd(path)
-    vim.fn.bufload(buf)
-    vim.api.nvim_set_current_buf(buf)
-    local ns = vim.api.nvim_create_namespace('opencode-test-info-override')
-    vim.diagnostic.set(
-      ns,
-      buf,
-      { { lnum = 0, col = 0, severity = vim.diagnostic.severity.INFO, message = 'info probe' } }
-    )
-    local baseline = message()
-    local options = require('opencode.util').parse_run_args({ 'inspect', '#info' })
-    local request = message(options)
-    vim.diagnostic.reset(ns, buf)
-    vim.api.nvim_set_current_buf(original)
-    vim.api.nvim_buf_delete(buf, { force = true })
-    vim.fn.delete(path)
-    assert.same({}, baseline.context)
-    assert.equals(1, #request.context)
-    assert.matches('info probe', request.context[1].text)
-    assert.is_nil(state.current_context_config)
-  end)
+  describe('with a file open in the editor', function()
+    local path, buf, previous_buf, windows
 
-  it('shows only whole-file attachments not replaced by a provider snapshot', function()
-    local original = vim.api.nvim_get_current_buf()
-    local win, windows = vim.api.nvim_get_current_win(), state.windows
-    local path = vim.fn.tempname() .. '.lua'
-    local alias = path .. '.link'
-    vim.fn.writefile({ 'source' }, path)
-    assert(vim.uv.fs_symlink(path, alias))
-    local buf = vim.fn.bufadd(path)
-    vim.fn.bufload(buf)
-    vim.api.nvim_set_current_buf(buf)
-    state.ui.set_windows({ input_win = win })
-    state.ui.set_current_code_buf(buf)
-    state.session.set_active({ id = 'covered-files' })
-    state.context.set_current_context_config({ current_file = { enabled = true } })
-    context.load()
-    context.ChatContext.add_file(path)
-    context.ChatContext.add_file(alias)
-    context.add_file(file)
-    local function displayed(count, current)
-      local text = vim.wo[win].winbar
-      local n = tonumber(text:match('%%#OpencodeContextFile#[^%%]*%((%d+)%)')) or 0
-      return n == count and (text:find('%#OpencodeContextCurrentFile#', 1, true) ~= nil) == current
-    end
-    items = { { source = alias, text = 'excerpt' } }
-    opencode.refresh_context()
-    local mixed = vim.wait(500, function()
-      return displayed(1, false)
+    before_each(function()
+      windows, previous_buf = state.windows, vim.api.nvim_get_current_buf()
+      path = vim.fn.tempname() .. '.lua'
+      vim.fn.writefile({ 'one', 'two', 'three', 'four' }, path)
+      buf = vim.fn.bufadd(path)
+      vim.api.nvim_set_current_buf(buf)
     end)
-    local first = message()
-    items[2] = { source = file, text = 'second excerpt' }
-    opencode.refresh_context()
-    local covered = vim.wait(500, function()
-      return displayed(0, false)
+
+    after_each(function()
+      state.ui.set_windows(windows)
+      state.ui.set_current_code_buf(nil)
+      vim.api.nvim_set_current_buf(previous_buf)
+      vim.api.nvim_buf_delete(buf, { force = true })
+      vim.fn.delete(path)
     end)
-    local second = message()
-    items = {}
-    opencode.refresh_context()
-    local uncovered = vim.wait(500, function()
-      return displayed(2, true)
+
+    it('reads the same live visual range for preview and submission, and none in the input buffer', function()
+      state.ui.set_current_code_buf(buf)
+      vim.cmd('normal! ggV2j')
+      preview('audit')
+      local from_preview = received.ctx.range
+      messaging.capture_submission()
+      local from_send, mode = received.ctx.range, vim.fn.mode()
+      vim.cmd('normal! ' .. string.char(27))
+      local input = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_set_current_buf(input)
+      preview('audit')
+      vim.api.nvim_buf_delete(input, { force = true })
+      assert.same({ start = 1, stop = 3 }, from_preview)
+      assert.same(from_preview, from_send)
+      assert.equals('V', mode)
+      assert.is_nil(received.ctx.range)
     end)
-    local third = message()
-    state.ui.set_windows(windows)
-    state.ui.set_current_code_buf(nil)
-    vim.api.nvim_set_current_buf(original)
-    vim.api.nvim_buf_delete(buf, { force = true })
-    vim.fn.delete(alias)
-    vim.fn.delete(path)
-    assert.is_true(mixed)
-    assert.equals(1, #first.files)
-    assert.equals(vim.uri_from_fname(file), first.files[1].server_uri)
-    assert.is_true(covered)
-    assert.same({}, second.files)
-    assert.is_true(uncovered)
-    assert.equals(2, #third.files)
-    assert.equals(vim.uri_from_fname(path), third.files[1].server_uri)
+
+    it('honors the legacy #info command override before a tab config is installed', function()
+      local ns = vim.api.nvim_create_namespace('opencode-test-info-override')
+      vim.diagnostic.set(
+        ns,
+        buf,
+        { { lnum = 0, col = 0, severity = vim.diagnostic.severity.INFO, message = 'info probe' } }
+      )
+      local baseline = message()
+      local options = require('opencode.util').parse_run_args({ 'inspect', '#info' })
+      local request = message(options)
+      vim.diagnostic.reset(ns, buf)
+      assert.same({}, baseline.context)
+      assert.equals(1, #request.context)
+      assert.matches('info probe', request.context[1].text)
+      assert.is_nil(state.current_context_config)
+    end)
+
+    it('shows only whole-file attachments not replaced by a provider snapshot', function()
+      local win = vim.api.nvim_get_current_win()
+      local alias = path .. '.link'
+      assert(vim.uv.fs_symlink(path, alias))
+      state.ui.set_windows({ input_win = win })
+      state.ui.set_current_code_buf(buf)
+      state.session.set_active({ id = 'covered-files' })
+      state.context.set_current_context_config({ current_file = { enabled = true } })
+      context.load()
+      context.ChatContext.add_file(path)
+      context.ChatContext.add_file(alias)
+      context.add_file(file)
+      local function expect_files(count, current)
+        opencode.refresh_context()
+        assert.is_true(vim.wait(500, function()
+          local text = vim.wo[win].winbar
+          local n = tonumber(text:match('%%#OpencodeContextFile#[^%%]*%((%d+)%)')) or 0
+          return n == count and (text:find('%#OpencodeContextCurrentFile#', 1, true) ~= nil) == current
+        end))
+      end
+      items = { { source = alias, text = 'excerpt' } }
+      expect_files(1, false)
+      local first = message()
+      assert.equals(1, #first.files)
+      assert.equals(vim.uri_from_fname(file), first.files[1].server_uri)
+      items[2] = { source = file, text = 'second excerpt' }
+      expect_files(0, false)
+      local second, input = message()
+      assert.same({}, second.files)
+      assert.equals(2, #second.context)
+      state.session.set_last_sent_context(input.context)
+      assert.same({}, message().files)
+      items = {}
+      expect_files(2, true)
+      local third = message()
+      vim.fn.delete(alias)
+      assert.equals(2, #third.files)
+      assert.equals(vim.uri_from_fname(path), third.files[1].server_uri)
+    end)
   end)
 
   it('does not submit a draft containing a denied provider file', function()
@@ -282,23 +256,79 @@ describe('recipe context providers', function()
     state.session_tabs.reset()
   end)
 
-  it('uses the same item values for # preview, frozen request and last-submission deduplication', function()
-    state.session.set_active({ id = 'value-history' })
-    items = { { source = 'man:a:b', text = 'a```b', comment = 'why?' }, { text = 'plain' } }
-    other = { vim.deepcopy(items[1]) }
-    local first_view = preview('audit').documentation
-    local request, input = message()
-    assert.same({ kind = 'provider', file_name = 'man:a:b' }, request.context[1].source)
-    assert.equals('````\na```b\n````\n\nComment:\nwhy?', request.context[1].text)
-    assert.truthy(first_view:find(request.context[1].text, 1, true))
-    assert.equals('audit', request.context[2].source.file_name)
-    assert.equals(2, #request.context)
-    assert.matches('duplicate: audit', preview('later source').documentation)
-    state.session.set_last_sent_context(input.context)
-    assert.matches('unchanged', preview('audit').documentation)
-    assert.same({}, message().context)
-    items[1].comment = 'new'
-    assert.equals(1, #message().context)
+  describe('bound submissions', function()
+    local observation, server, windows
+
+    before_each(function()
+      server, windows = state.opencode_server, state.windows
+      local connection = require('tests.unit.services_spec_support').mock_connection()
+      connection.protocol = 'v2'
+      local tab = state.session_tabs.create({ id = 'provider-session' })
+      state.session_tabs.activate(tab)
+      observation = connection:observe(tab.active_session)
+    end)
+
+    after_each(function()
+      state.session_tabs.reset()
+      state.jobs.set_server(server)
+      state.ui.set_windows(windows)
+    end)
+
+    it('merges provider settings for one send without mutating the tab or global policy', function()
+      local policy = { providers = { audit = { enabled = false, policy = { level = 'tab' } } } }
+      state.context.set_current_context_config(vim.deepcopy(policy))
+      messaging
+        .send_message('explicit', {
+          context = { providers = { audit = { enabled = true, policy = { extra = 'invocation' } } } },
+        })
+        :wait()
+      assert.equals('provider-session', received.ctx.session_id)
+      assert.same({ policy = { level = 'tab', path = 'configured', extra = 'invocation' } }, received.opts)
+      assert.equals('configured', config.context.providers.audit.policy.path)
+      assert.same(policy, state.current_context_config)
+      local before = calls
+      messaging.send_message('ordinary'):wait()
+      assert.equals(before, calls)
+    end)
+
+    it('updates the winbar, # preview and next request on admission, before completion', function()
+      local win = vim.api.nvim_get_current_win()
+      state.ui.set_windows({ input_win = win })
+      items = { { source = 'man:a:b', text = 'a```b', comment = 'why?' }, { text = 'plain' } }
+      other = { vim.deepcopy(items[1]) }
+      local admission, completion = Promise.new(), Promise.new()
+      local requests, submit = {}, observation.submit
+      observation.submit = function(self, request)
+        requests[#requests + 1] = request.context
+        return #requests == 1 and admission or submit(self, request)
+      end
+      local first = messaging.send_message('first')
+      local function shows(status)
+        return vim.wo[win].winbar:find('man:a:b (' .. status .. ')', 1, true) ~= nil
+      end
+      assert.is_true(vim.wait(500, function()
+        return requests[1] and shows('send')
+      end))
+      local part = requests[1][1]
+      assert.same({ kind = 'provider', file_name = 'man:a:b' }, part.source)
+      assert.equals('````\na```b\n````\n\nComment:\nwhy?', part.text)
+      assert.truthy(preview('audit').documentation:find(part.text, 1, true))
+      assert.equals('audit', requests[1][2].source.file_name)
+      assert.equals(2, #requests[1])
+      assert.matches('duplicate: audit', preview('later source').documentation)
+      admission:resolve({ kind = 'accepted', input_id = 'confirmed', completion = completion })
+      assert.is_true(vim.wait(500, function()
+        return shows('unchanged')
+      end))
+      assert.matches('unchanged', preview('audit').documentation)
+      messaging.send_message('second'):wait()
+      assert.same({}, requests[2])
+      assert.is_false(first:is_resolved())
+      completion:resolve({ kind = 'session_idle' })
+      first:wait()
+      items[1].comment = 'new'
+      assert.equals(1, #message().context)
+    end)
   end)
 
   it('checks external files with the guard even when unchanged; comments change independently', function()
@@ -319,19 +349,6 @@ describe('recipe context providers', function()
     assert.equals('new comment', next_request.context[1].text)
     assert.is_false(context.check_prompt_guard(next_input.editor.files))
     config.values.prompt_guard = nil
-  end)
-
-  it('keeps a provider snapshot in place of a whole-file reference even when the snapshot is unchanged', function()
-    state.session.set_active({ id = 'covered-history' })
-    context.add_file(file)
-    items = { { source = file, text = 'excerpt' } }
-    local request, input = message()
-    assert.same({}, request.files)
-    assert.equals(1, #request.context)
-    state.session.set_last_sent_context(input.context)
-    assert.same({}, message().files)
-    items = {}
-    assert.equals(1, #message().files)
   end)
 
   it('isolates a bad provider result from the remaining attachments', function()

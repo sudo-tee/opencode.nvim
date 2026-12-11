@@ -22,6 +22,7 @@ describe('git_diff command destinations', function()
       assert.equals(0, vim.system({ 'git', 'init', '-q', dir }):wait().code)
       vim.fn.writefile({ 'staged in ' .. name }, dir .. '/note')
       assert.equals(0, vim.system({ 'git', 'add', 'note' }, { cwd = dir }):wait().code)
+      vim.fn.writefile({ 'unstaged edit' }, dir .. '/note')
       return tabs.create({ id = name, location = { directory = dir } })
     end
     a, b = create('bound'), create('editor')

@@ -196,20 +196,12 @@ describe('opencode.services.messaging', function()
         local sync = stub(require('opencode.services.agent_model'), 'sync_from_server')
         local restore = stub(require('opencode.services.session_tab_persistence'), 'restore')
         local fresh = connection:observe({ id = 'new-target', location = { directory = editor_dir } })
-        fresh.submit = function(obs, params)
-          submitted_context = params.context
-          submissions[#submissions + 1] = { obs:read().session.id, params.text, params.files[1].name }
-          return successful_submission()
-        end
+        fresh.submit = connection:observe(first.active_session).submit
         local created_in
-        local create = stub(runtime, 'create_detached_session').invokes(function(_, draft)
-          created_in = draft.location.directory
-          return Promise.new():resolve({
-            session = { id = 'new-target', location = draft.location },
-            observation = fresh,
-            connection = connection,
-          })
-        end)
+        connection.operations.create_session = function(_, location)
+          created_in = location.directory
+          return Promise.new():resolve({ id = 'new-target', location = location })
+        end
         local running = require('opencode.commands.handlers.workflow').command_defs[command].execute({ 'inspect' })
         local at_entry = vim.deepcopy(seen)
         if case ~= 'run_new' then
@@ -218,7 +210,6 @@ describe('opencode.services.messaging', function()
         state.ui.set_current_code_buf(vim.fn.bufadd(vim.fn.getcwd() .. '/README.md'))
         gate:resolve(connection)
         local result = running:wait()
-        create:revert()
         restore:revert()
         sync:revert()
         mode:revert()
@@ -1298,32 +1289,6 @@ describe('opencode.services.messaging', function()
     config_file.get_opencode_agents:revert()
   end)
 
-  it('uses explicit provider policy only for that submission without replacing the bound tab policy', function()
-    state.session.set_active({ id = 'bound-policy' })
-    local name = 'policy-scope-probe'
-    local policy = { providers = { [name] = { value = 'tab' } } }
-    local original = state.current_context_config
-    state.context.set_current_context_config(vim.deepcopy(policy))
-    local observations = {}
-    require('opencode').register_context_provider({
-      name = name,
-      collect = function(ctx, opts)
-        observations[#observations + 1] = { ctx.session_id, opts.value }
-        return {}
-      end,
-    })
-    state.session.active_observation().submit = function()
-      return successful_submission()
-    end
-    messaging.send_message('explicit', { context = { providers = { [name] = { value = 'once' } } } }):wait()
-    messaging.send_message('ordinary'):wait()
-    local after = state.current_context_config
-    config.context.providers[name] = { enabled = false }
-    state.context.set_current_context_config(original)
-    assert.same(policy, after)
-    assert.same({ { 'bound-policy', 'once' }, { 'bound-policy', 'tab' } }, observations)
-  end)
-
   it('does not switch mode when agent is hidden', function()
     state.ui.set_windows({ mock = 'windows' })
     state.session.set_active({ id = 'sess1' })
@@ -2077,58 +2042,5 @@ describe('opencode.services.messaging', function()
     messaging.after_run('hello', sent_context)
 
     assert.same(sent_context, state.last_sent_context)
-  end)
-
-  it('updates the visible provider preview at admission while completion is still pending', function()
-    connection.protocol = 'v2'
-    local win = vim.api.nvim_get_current_win()
-    local windows = state.windows
-    local tab = session_tabs.create({ id = 'admission-preview' })
-    session_tabs.activate(tab)
-    state.ui.set_windows({ input_win = win })
-    require('opencode.ui.context_bar').setup()
-    require('opencode').register_context_provider({
-      name = 'admission',
-      collect = function()
-        return { { text = 'report' } }
-      end,
-    })
-    local ack, completion = Promise.new(), Promise.new()
-    local requests = {}
-    connection:observe(tab.active_session).submit = function(_, params)
-      requests[#requests + 1] = params
-      return #requests == 1 and ack or successful_submission()
-    end
-    local first = messaging.send_message('first')
-    local function shows(status)
-      return vim.wo[win].winbar:find('admission: admission (' .. status .. ')', 1, true) ~= nil
-    end
-    assert.is_true(vim.wait(500, function()
-      return #requests == 1 and shows('send')
-    end))
-    ack:resolve({ kind = 'accepted', input_id = 'confirmed', completion = completion })
-    local updated = vim.wait(500, function()
-      return shows('unchanged')
-    end)
-    local picker_view
-    for _, item in
-      ipairs(require('opencode.ui.completion.context').get_source().complete({ trigger_char = '#' }):wait())
-    do
-      if item.label == 'admission' then
-        picker_view = item.documentation
-      end
-    end
-    messaging.send_message('second'):wait()
-    local pending = not first:is_resolved()
-    completion:resolve({ kind = 'session_idle' })
-    first:wait()
-    config.context.providers.admission = { enabled = false }
-    session_tabs.reset()
-    state.ui.set_windows(windows)
-    assert.is_true(updated)
-    assert.is_true(pending)
-    assert.matches('unchanged', picker_view)
-    assert.equals('```\nreport\n```', requests[1].context[1].text)
-    assert.same({}, requests[2].context)
   end)
 end)

@@ -163,8 +163,7 @@ local function format_winbar_text(segments)
     end
   end
 
-  local show_guard_indicator = prompt_guard_indicator.is_denied()
-  local left = show_guard_indicator and prompt_guard_indicator.get_formatted() or ''
+  local left = prompt_guard_indicator.get_formatted()
   return left .. right_align .. table.concat(parts, '')
 end
 

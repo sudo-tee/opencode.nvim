@@ -5,12 +5,46 @@ local config_file = require('opencode.config_file')
 
 describe('asynchronous snapshot operations', function()
   local original_system, original_notify, original_getcwd, original_path, original_session, original_delete
-  local calls, notify, cwd
+  local original_schedule
+  local calls, notify, cwd, git_dir
+  local callbacks, scheduled
+
+  local function drain_scheduled()
+    while #scheduled > 0 do
+      local batch = scheduled
+      scheduled = {}
+      for _, resume in ipairs(batch) do
+        resume()
+      end
+    end
+  end
+
+  local function control_git()
+    callbacks, scheduled = {}, {}
+    vim.schedule = function(resume)
+      scheduled[#scheduled + 1] = resume
+    end
+    vim.system = function(cmd, opts, on_exit)
+      calls[#calls + 1] = { cmd = cmd, opts = opts }
+      callbacks[#calls] = on_exit
+      return {}
+    end
+  end
+
+  local function finish_git(index, result)
+    local on_exit = assert(callbacks[index], 'No pending Git call at index ' .. index)
+    callbacks[index] = nil
+    on_exit(result)
+    drain_scheduled()
+  end
+
   before_each(function()
     original_system, original_notify = vim.system, vim.notify
+    original_schedule = vim.schedule
     original_getcwd, original_path = vim.fn.getcwd, config_file.get_workspace_snapshot_path
     original_session, original_delete = state.active_session, vim.fn.delete
     cwd, calls = '/mock/project/root', {}
+    git_dir = vim.fn.tempname()
     vim.fn.getcwd = function()
       return cwd
     end
@@ -18,7 +52,7 @@ describe('asynchronous snapshot operations', function()
       notify = message
     end
     config_file.get_workspace_snapshot_path = function()
-      return Promise.new():resolve('/mock/gitdir')
+      return Promise.new():resolve(git_dir)
     end
     state.session.set_active({ id = 'origin' })
     vim.system = function(cmd, opts, on_exit)
@@ -32,6 +66,15 @@ describe('asynchronous snapshot operations', function()
     end
   end)
   after_each(function()
+    if callbacks then
+      -- Settle mocked processes even if an assertion stops the test, so the index lock is released.
+      drain_scheduled()
+      while next(callbacks) do
+        finish_git(next(callbacks), { code = 1, stderr = 'Test ended before Git completed' })
+      end
+      callbacks, scheduled = nil, nil
+    end
+    vim.schedule = original_schedule
     vim.system, vim.notify = original_system, original_notify
     vim.fn.getcwd, config_file.get_workspace_snapshot_path = original_getcwd, original_path
     vim.fn.delete = original_delete
@@ -40,8 +83,8 @@ describe('asynchronous snapshot operations', function()
   it('runs read-tree and checkout-index in order', function()
     assert.is_true(snapshot.restore('abc123'):wait())
     assert.equals(2, #calls)
-    assert.same({ 'git', '--git-dir', '/mock/gitdir', '--work-tree', cwd, 'read-tree', 'abc123' }, calls[1].cmd)
-    assert.same({ 'git', '--git-dir', '/mock/gitdir', '--work-tree', cwd, 'checkout-index', '-a', '-f' }, calls[2].cmd)
+    assert.same({ 'git', '--git-dir', git_dir, '--work-tree', cwd, 'read-tree', 'abc123' }, calls[1].cmd)
+    assert.same({ 'git', '--git-dir', git_dir, '--work-tree', cwd, 'checkout-index', '-a', '-f' }, calls[2].cmd)
     assert.matches('Restored snapshot', notify)
   end)
   it('rejects without an active session', function()
@@ -72,25 +115,18 @@ describe('asynchronous snapshot operations', function()
       assert.equals('/mock/project/root', directory)
       return path
     end
-    local callbacks = {}
-    vim.system = function(cmd, opts, cb)
-      calls[#calls + 1] = { cmd = cmd, opts = opts }
-      callbacks[#callbacks + 1] = cb
-      return {}
-    end
+    control_git()
     local result = snapshot.restore('abc123')
     assert.is_false(result:is_resolved())
     cwd = '/another/project'
     state.session.set_active({ id = 'another' })
-    path:resolve('/mock/gitdir')
-    assert.is_true(vim.wait(200, function()
-      return #callbacks == 1
-    end))
-    callbacks[1]({ code = 0, stdout = '' })
-    assert.is_true(vim.wait(200, function()
-      return #callbacks == 2
-    end))
-    callbacks[2]({ code = 0, stdout = '' })
+    path:resolve(git_dir)
+    drain_scheduled()
+    assert.equals(1, #calls)
+    finish_git(1, { code = 0, stdout = '' })
+    assert.equals(2, #calls)
+    finish_git(2, { code = 0, stdout = '' })
+    assert.is_true(result:is_resolved())
     assert.is_true(result:wait())
     for _, call in ipairs(calls) do
       assert.equals('/mock/project/root', call.opts.cwd)
@@ -98,28 +134,21 @@ describe('asynchronous snapshot operations', function()
     end
   end)
   it('serializes operations sharing a snapshot index', function()
-    local callbacks = {}
-    vim.system = function(cmd, _, cb)
-      calls[#calls + 1] = cmd
-      callbacks[#callbacks + 1] = cb
-      return {}
-    end
+    control_git()
     local first, second = snapshot.restore('first'), snapshot.restore('second')
     assert.equals(1, #calls)
-    callbacks[1]({ code = 0, stdout = '' })
-    assert.is_true(vim.wait(200, function()
-      return #calls == 2
-    end))
-    callbacks[2]({ code = 0, stdout = '' })
-    assert.is_true(vim.wait(200, function()
-      return #calls == 3
-    end))
-    assert.equals('second', calls[3][7])
-    callbacks[3]({ code = 0, stdout = '' })
-    assert.is_true(vim.wait(200, function()
-      return #calls == 4
-    end))
-    callbacks[4]({ code = 0, stdout = '' })
+    finish_git(1, { code = 0, stdout = '' })
+    assert.equals(2, #calls)
+    assert.equals('checkout-index', calls[2].cmd[6])
+    assert.is_false(second:is_resolved())
+    finish_git(2, { code = 0, stdout = '' })
+    assert.equals(3, #calls)
+    assert.equals('second', calls[3].cmd[7])
+    finish_git(3, { code = 0, stdout = '' })
+    assert.equals(4, #calls)
+    finish_git(4, { code = 0, stdout = '' })
+    assert.is_true(first:is_resolved())
+    assert.is_true(second:is_resolved())
     assert.is_true(first:wait())
     assert.is_true(second:wait())
   end)

@@ -124,6 +124,7 @@ function M.close()
 end
 
 ---@return string|nil # Input content, or nil when the input window is not mounted
+---@return fun()? restore_unsent
 function M.take_input()
   local windows = state.windows
   if not windows or not M.mounted(windows) then
@@ -131,13 +132,38 @@ function M.take_input()
   end
   ---@cast windows { input_buf: integer }
 
-  local input_content = table.concat(vim.api.nvim_buf_get_lines(windows.input_buf, 0, -1, false), '\n')
-  vim.api.nvim_buf_set_lines(windows.input_buf, 0, -1, false, {})
+  local buf = windows.input_buf
+  local tab_id = state.active_session_tab
+  local session_id = state.active_session and state.active_session.id
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
   vim.api.nvim_exec_autocmds('TextChanged', {
-    buffer = windows.input_buf,
+    buffer = buf,
     modeline = false,
   })
-  return input_content
+  local function restore_unsent()
+    local active = tab_id == state.active_session_tab
+    local owner = active and state or (tab_id and state.session_tabs.get(tab_id))
+    local buffers = owner and (owner.windows or owner._hidden_buffers)
+    if
+      not owner
+      or not buffers
+      or buffers.input_buf ~= buf
+      or (owner.active_session and owner.active_session.id) ~= session_id
+      or state.ui.get_buffer_changedtick(buf) ~= tick
+    then
+      require('opencode.log').notify('Input not sent; could not restore the original draft.', vim.log.levels.WARN)
+      return
+    end
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    if active then
+      state.ui.set_input_content(lines)
+    else
+      owner.input_content = lines
+    end
+  end
+  return table.concat(lines, '\n'), restore_unsent
 end
 
 M._append_to_input = function(text)

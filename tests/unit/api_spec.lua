@@ -181,14 +181,20 @@ describe('opencode.api', function()
     end)
 
     it('routes command and public API skill activation through the same service', function()
+      local saved_session = state.active_session
+      state.session.set_active(mk_session('skill-routing'))
       local open = stub(session_runtime, 'open').returns(resolved(true))
-      local activate = stub(messaging, 'run_skill').returns(resolved(true))
+      local calls = {}
+      local activate = stub(messaging, 'run_skill').invokes(function(name, prompt)
+        calls[#calls + 1] = { name, prompt }
+        return resolved(true)
+      end)
       commands.execute_command_opts({ args = 'skill review fix current changes', range = 0 }):wait()
       api.run_skill('review', 'fix current changes'):wait()
-      assert.stub(activate).was_called(2)
-      assert.stub(activate).was_called_with('review', 'fix current changes')
+      assert.same({ { 'review', 'fix current changes' }, { 'review', 'fix current changes' } }, calls)
       activate:revert()
       open:revert()
+      state.session.set_active(saved_session)
     end)
 
     it('reports invalid nested subcommand before execution', function()

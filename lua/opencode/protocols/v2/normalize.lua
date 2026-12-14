@@ -744,23 +744,45 @@ local function mapped_idle(_, info)
   return nil
 end
 
+local function mapped_editor_context(file, context_name, source_name)
+  editor_context_file_shape:parse(file, 'V2 observation: invalid editor context attachment')
+  local ok, text = pcall(vim.base64.decode, file.data)
+  if not ok then
+    return {
+      kind = 'editor_context',
+      synthetic = true,
+      ignored = file.ignored,
+      source = { kind = 'attachment', file_name = file.name },
+      text = 'Cannot decode attachment: invalid base64',
+    }
+  end
+  local context_entry, decode_err = shared_decode_editor_context(
+    context_name,
+    text,
+    file.name,
+    true,
+    file.ignored,
+    source_name ~= '' and source_name or nil
+  )
+  v.expect(not decode_err, 'V2 observation: ' .. tostring(decode_err))
+  v.expect(context_entry ~= nil, 'V2 observation: invalid ' .. tostring(context_name) .. ' editor context attachment')
+  ---@cast context_entry table
+  return context_entry
+end
+
 local function append_user_file(entry, file, index, text)
   shape(file, {}, 'invalid file attachment')
-  local source_kind = type(file.name) == 'string' and file.name:match('^editor%-context:([%a_]+)') or nil
+  local source_kind, source_name
+  if type(file.name) == 'string' then
+    source_kind, source_name = file.name:match('^editor%-context:([^:]+):?(.*)$')
+  end
   local context_name = source_kind and (editor_context_wire_types[source_kind] or source_kind)
 
   local part
   if not context_name then
     part = mapped_file(file, text)
   else
-    -- Editor-context attachments are mapped to the same contract as V1 synthetic parts.
-    editor_context_file_shape:parse(file, 'V2 observation: invalid editor context attachment')
-    local context_entry, decode_err =
-      shared_decode_editor_context(context_name, vim.base64.decode(file.data), file.name, true, file.ignored)
-    v.expect(not decode_err, 'V2 observation: ' .. tostring(decode_err))
-    v.expect(context_entry ~= nil, 'V2 observation: invalid ' .. tostring(context_name) .. ' editor context attachment')
-    ---@cast context_entry table
-    part = context_entry
+    part = mapped_editor_context(file, context_name, source_name)
   end
   part.id = synthetic_id(entry.id, 'file', index)
   entry.content[#entry.content + 1] = part

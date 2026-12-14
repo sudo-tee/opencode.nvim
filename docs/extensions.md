@@ -267,21 +267,29 @@ formatter. For complete formatters covering `pty_spawn` and `pty_read`, see the
 
 ## Prompt guard
 
-`prompt_guard(mentioned_files)` must return a boolean. It receives a list of
-mentioned file paths and can also inspect Neovim state:
+`prompt_guard(file_paths)` must return a boolean. In the main chat, the list
+contains explicitly attached files and the current file when `current_file`
+is enabled. The callback receives each distinct path as attached. For example,
+attaching `/tmp/x` on macOS does not change the callback argument to
+`/private/tmp/x`. To match a file under any symlink, resolve both the incoming
+path and the configured path before comparing them.
 
 ```lua
 require('opencode').setup({
-  prompt_guard = function(mentioned_files)
+  prompt_guard = function(file_paths)
     local blocked = vim.fn.expand('~/work/private-project')
     return vim.fn.getcwd() ~= blocked
   end,
 })
 ```
 
-The guard runs before each prompt is sent and when a session opens. `false`
-blocks the action. An error or a non-boolean result also blocks it and reports
-why. The context bar shows when the guard has blocked something.
+Main chat checks the paths captured for the submission, before an excerpt can
+replace its whole-file attachment. V2 skill activation without a prompt checks
+its captured paths before creating a session. The context bar and the
+input-focus check on open use the current chat context.
+Returning `false` denies submission or activation; an error or non-boolean
+return does the same and reports why. Quick chat checks only the target buffer's
+name as Neovim supplies it, or an empty list for an unnamed buffer.
 
 The example only matches that exact directory, not its subdirectories. The
 guard only controls what Neovim sends; it does not limit what the agent can

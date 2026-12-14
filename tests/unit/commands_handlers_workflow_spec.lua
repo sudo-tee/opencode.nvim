@@ -37,14 +37,15 @@ describe('opencode.commands.handlers.workflow', function()
       hidden = stub(input_window, 'is_hidden').returns(false)
       get_key = stub(config, 'get_key_for_function').returns('/')
       slash_args = nil
-      get_commands = stub(require('opencode.commands.slash'), 'get_commands').returns(Promise.new():resolve({
-        {
-          slash_cmd = '/test',
-          fn = function(args)
-            slash_args = args
-          end,
-        },
-      }))
+      get_commands = stub(require('opencode.config_file'), 'get_user_commands').returns(Promise.new():resolve({}))
+      require('opencode.services.slash_registry').register({
+        name = 'test',
+        desc = 'Test',
+        args = true,
+        fn = function(args)
+          slash_args = args
+        end,
+      })
       system = stub(vim, 'system')
       notify = stub(vim, 'notify')
     end)
@@ -55,6 +56,7 @@ describe('opencode.commands.handlers.workflow', function()
       hidden:revert()
       get_key:revert()
       get_commands:revert()
+      require('opencode.services.slash_registry').unregister('test')
       system:revert()
       notify:revert()
       config.ui.input.auto_hide = original_auto_hide

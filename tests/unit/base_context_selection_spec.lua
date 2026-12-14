@@ -63,6 +63,7 @@ describe('visual selection buffer ownership', function()
     vim.cmd('normal! v')
 
     assert.same({ text = '#', lines = '1, 1' }, base_context.get_current_selection(context_config))
+    assert.equals('v', vim.fn.mode())
   end)
 
   it('captures file selections when no code buffer has been remembered', function()

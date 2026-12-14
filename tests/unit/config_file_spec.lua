@@ -80,6 +80,30 @@ describe('config_file.setup', function()
     end):wait()
   end)
 
+  for _, case in ipairs({
+    { 'get_config', config_file.get_opencode_config, { model = 'p/build' } },
+    { 'list_primary_agents', config_file.get_opencode_agents, { 'build' } },
+  }) do
+    it('retries ' .. case[1] .. ' on the captured connection and directory', function()
+      local locations = {}
+      local target = { location = { directory = '/original' } }
+      set_operations({
+        [case[1]] = function(connection, location)
+          assert.equals(target.connection, connection)
+          locations[#locations + 1] = location.directory
+          if #locations == 1 then
+            set_operations({})
+            return Promise.new():reject('temporarily unavailable')
+          end
+          return Promise.new():resolve(case[3])
+        end,
+      })
+      target.connection = state.opencode_server
+      assert.same(case[3], case[2](target):wait())
+      assert.same({ '/original', '/original' }, locations)
+    end)
+  end
+
   it('retries an empty primary-agent response while the server initializes', function()
     local original_defer_fn = vim.defer_fn
     local attempts = 0

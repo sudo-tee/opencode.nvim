@@ -112,6 +112,33 @@ M.cycle_variant = Promise.async(function()
   M.set_variant(next_variant)
 end)
 
+local function primary_mode(mode, default_mode, agents)
+  if mode and vim.tbl_contains(agents, mode) then
+    return mode
+  end
+  if default_mode and vim.tbl_contains(agents, default_mode) then
+    return default_mode
+  end
+  return agents[1]
+end
+
+local function configured_model(cfg, mode)
+  local model = cfg and cfg.agent and cfg.agent[mode] and cfg.agent[mode].model
+  if model and model ~= '' then
+    return model
+  end
+  if cfg and cfg.model and cfg.model ~= '' then
+    return cfg.model
+  end
+end
+
+local function catalog_default(catalog)
+  local providers = vim.tbl_keys(catalog and catalog.default or {})
+  table.sort(providers)
+  local provider = providers[1]
+  return provider and provider .. '/' .. catalog.default[provider]
+end
+
 --- Apply mode and resolve its associated model from config.
 --- No session guards; callers are responsible for validation.
 ---@param mode string
@@ -119,15 +146,9 @@ local apply_mode = Promise.async(function(mode)
   state.model.set_mode(mode)
   local opencode_config = config_file.get_opencode_config():await() --[[@as OpencodeConfigFile]]
 
-  local agent_config = opencode_config and opencode_config.agent or {}
-  local mode_config = agent_config[mode] or {}
-
-  if state.user_mode_model_map[mode] then
-    state.model.set_model(state.user_mode_model_map[mode])
-  elseif mode_config.model and mode_config.model ~= '' then
-    state.model.set_model(mode_config.model)
-  elseif opencode_config and opencode_config.model and opencode_config.model ~= '' then
-    state.model.set_model(opencode_config.model)
+  local model = state.user_mode_model_map[mode] or configured_model(opencode_config, mode)
+  if model then
+    state.model.set_model(model)
   end
 end)
 
@@ -163,13 +184,10 @@ M.ensure_current_mode = Promise.async(function()
     log.notify('No available agents found', vim.log.levels.ERROR)
     return false
   end
-  if state.current_mode and vim.tbl_contains(available_agents, state.current_mode) then
-    return true
+  local mode = primary_mode(state.current_mode, require('opencode.config').default_mode, available_agents)
+  if mode ~= state.current_mode then
+    apply_mode(mode):await()
   end
-  local default_mode = require('opencode.config').default_mode
-  local mode = (default_mode and vim.tbl_contains(available_agents, default_mode)) and default_mode
-    or available_agents[1]
-  apply_mode(mode):await()
   return true
 end)
 
@@ -243,36 +261,67 @@ M.initialize_current_model = Promise.async(function(opts)
   if not is_current() then
     return
   end
-  local mode_config = cfg and cfg.agent and cfg.agent[state.current_mode]
-  if mode_config and mode_config.model and mode_config.model ~= '' then
-    state.model.set_model(mode_config.model)
-  elseif cfg and cfg.model and cfg.model ~= '' then
-    state.model.set_model(cfg.model)
-  else
+  local model = configured_model(cfg, state.current_mode)
+  if not model then
     local catalog = config_file.get_opencode_providers():await()
     if not is_current() then
       return
     end
-    local providers = vim.tbl_keys(catalog and catalog.default or {})
-    table.sort(providers)
-    local provider = providers[1]
-    if provider and catalog.default[provider] then
-      state.model.set_model(provider .. '/' .. catalog.default[provider])
-    end
+    model = catalog_default(catalog)
+  end
+  if model then
+    state.model.set_model(model)
   end
 
   return state.current_model
 end)
 
----Resolve current choices and missing defaults for a new interactive session.
----Rejects when no primary agent is available or a lookup propagates an error.
----@type fun(): Promise<OpencodeSessionSelection>
-M.resolve_session_selection = Promise.async(function()
-  if not M.ensure_current_mode():await() then
+---@class OpencodeCreationChoices: OpencodeSessionSelection
+---@field default_mode? string
+---@field mode_models table<string,string>
+
+---@param owner OpencodeState|OpencodeSessionTabRuntime
+---@return OpencodeCreationChoices
+function M.capture_selection(owner)
+  return {
+    mode = owner.current_mode,
+    model = owner.current_model,
+    variant = owner.current_variant,
+    default_mode = require('opencode.config').default_mode,
+    mode_models = vim.deepcopy(owner.user_mode_model_map or {}),
+  }
+end
+
+---Resolve missing fields in the creation request, without projecting them into a tab.
+---@param connection OpencodeV1Connection|OpencodeV2Connection
+---@param location OpencodeLocation
+---@param choices OpencodeCreationChoices
+---@return OpencodeSessionSelection
+M.resolve_session_selection = Promise.async(function(connection, location, choices)
+  local target = { connection = connection, location = location }
+  local mode = primary_mode(choices.mode, choices.default_mode, config_file.get_opencode_agents(target):await())
+  if not mode then
     error('Cannot resolve session agent')
   end
-  M.initialize_current_model():await()
-  return { mode = state.current_mode, model = state.current_model, variant = state.current_variant }
+  local model = choices.model
+  if mode ~= choices.mode then
+    model = choices.mode_models[mode]
+  end
+  if not model then
+    model = configured_model(config_file.get_opencode_config(target):await(), mode) or choices.model
+  end
+  if not model then
+    model = catalog_default(
+      connection.operations
+        .get_model_catalog(connection, location, util.apply_path_map, util.apply_reverse_path_map)
+        :await()
+    )
+  end
+  local variant = choices.variant
+  if model ~= choices.model then
+    variant = state.model.saved_variant(model)
+  end
+  return { mode = mode, model = model, variant = variant }
 end)
 
 ---Apply a server-side model selection ({id or modelID, providerID, variant?})

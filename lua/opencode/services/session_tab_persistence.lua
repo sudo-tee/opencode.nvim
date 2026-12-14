@@ -25,7 +25,12 @@ local generation = 0
 local requested_cwd
 ---@type string|nil
 local requested_server
----@type Promise<nil>|nil
+---@class OpencodeRestoredTab
+---@field replaced string
+---@field tab_id string
+---@field session OpencodeSession
+
+---@type Promise<OpencodeRestoredTab?>|nil
 local pending_restore
 ---True while restore replays an on-disk layout into memory; those mutations
 ---must not bounce back to disk.
@@ -297,11 +302,11 @@ local restore_snapshot = Promise.async(function(snapshot, current, cwd, backgrou
     if save_timer then
       save_timer:stop()
     end
+    local selected = active or restored[1]
     local ok, err = pcall(function()
       if before_switch then
         before_switch(true)
       end
-      local selected = active or restored[1]
       selected.input_content = current.input_content
       tabs.remove(current)
       tabs.activate(selected)
@@ -312,6 +317,7 @@ local restore_snapshot = Promise.async(function(snapshot, current, cwd, backgrou
     if not ok then
       error(err)
     end
+    return { replaced = current.id, tab_id = selected.id, session = selected.active_session }
   end
 end)
 
@@ -326,7 +332,7 @@ end
 ---@param background boolean Explicit new-session opens keep the current tab and append saved tabs behind it.
 ---@param before_switch? fun(replacing_draft?: boolean) Called before parking a group or replacing its initial draft
 ---@param directory? string Editor cwd, never a tab's bound directory
----@return Promise<nil>|nil
+---@return Promise<OpencodeRestoredTab?>|nil
 function M.restore(background, before_switch, directory)
   if not config.ui.restore_tabs_on_startup then
     log.debug('restore skip: restore_tabs_on_startup is off')
@@ -408,7 +414,7 @@ function M.restore(background, before_switch, directory)
     end
     group.restoring = true
     group.restore_generation = request
-    restore_snapshot(snapshot, current[1], cwd, background, function()
+    local selection = restore_snapshot(snapshot, current[1], cwd, background, function()
       return owner == group and request == generation
     end, before_switch):await()
     if group.restore_generation == request then
@@ -417,6 +423,7 @@ function M.restore(background, before_switch, directory)
         group.attempted = false
       end
     end
+    return selection
   end)():catch(function(err)
     if group and (not group.restore_generation or group.restore_generation == request) then
       group.failed = true

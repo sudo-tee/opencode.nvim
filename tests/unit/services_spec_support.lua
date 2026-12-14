@@ -71,7 +71,7 @@ function M.mock_connection()
     end
     function observation:prepare_message(opts, selected)
       if self._connection.protocol == 'v2' then
-        return {}, {}
+        return { skills = opts.skills }, {}
       end
       return require('opencode.protocols.v1.observation').prepare_message(opts, selected)
     end

@@ -68,6 +68,29 @@ describe('V1 historical synthetic editor context', function()
     assert.same({ { message = 'bad value', severity = 2, position = 'l8:c3' } }, content.diagnostics)
   end)
 
+  it('reads provider text attachments from historical metadata', function()
+    local provider = part({ content = 'provider output' })
+    provider.metadata = { context_type = 'provider', filename = 'diagnostics' }
+    provider.text = 'provider output'
+
+    local content, diagnostic = normalize.mapped_content(provider)
+
+    assert.is_nil(diagnostic)
+    assert.equals('editor_context', content.kind)
+    assert.same({ kind = 'provider', file_name = 'diagnostics', media_type = 'text/plain' }, content.source)
+    assert.equals('provider output', content.text)
+  end)
+
+  it('retains the text and diagnoses an invalid attachment label', function()
+    local native = part({})
+    native.text = 'notes'
+    native.metadata = { context_type = 'provider', filename = 42 }
+    local entry, diagnostic = normalize.mapped_content(native)
+    assert.equals('invalid editor context filename', diagnostic)
+    assert.equals('text', entry.kind)
+    assert.equals('notes', entry.text)
+  end)
+
   it('renders valid legacy hint diagnostics without dropping or crashing on their severity', function()
     local content = normalize.mapped_content(part({
       context_type = 'diagnostics',

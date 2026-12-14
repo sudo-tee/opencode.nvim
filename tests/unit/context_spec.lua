@@ -365,6 +365,27 @@ describe('format_message', function()
     assert.same({ start_byte = 16, end_byte = 23 }, input.agents[1].mention)
   end)
 
+  it('checks each distinct attached path spelling and the current file', function()
+    mock_context.mentioned_files = { '/tmp/foo.lua', '/tmp/foo.lua', '/tmp/./foo.lua' }
+    mock_context.current_file = {
+      path = '/tmp/current.lua',
+      name = 'current.lua',
+      extension = 'lua',
+    }
+
+    local config = require('opencode.config')
+    local previous = config.values.prompt_guard
+    local received
+    config.values.prompt_guard = function(paths)
+      received = paths
+      return false
+    end
+    local allowed = require('opencode.ui.prompt_guard_indicator').get_status()
+    config.values.prompt_guard = previous
+    assert.is_false(allowed)
+    assert.same({ '/tmp/foo.lua', '/tmp/./foo.lua', '/tmp/current.lua' }, received)
+  end)
+
   it('captures the video MIME type for mentioned MP4 files', function()
     local submission = context.snapshot()
     submission.mentioned_files = { '/tmp/demo.MP4' }

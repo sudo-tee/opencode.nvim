@@ -258,22 +258,33 @@ describe('opencode.services.agent_model', function()
     state.model.set_mode('plan')
     state.model.set_model('custom/chosen')
     state.model.set_variant('high')
-    stub(config_file, 'get_opencode_agents').returns(Promise.new():resolve({ 'plan' }))
-
-    local selected = agent_model.resolve_session_selection():wait()
+    local connection = {
+      operations = {
+        list_primary_agents = function()
+          return Promise.new():resolve({ 'plan' })
+        end,
+      },
+    }
+    local selected = agent_model
+      .resolve_session_selection(connection, { directory = '/A' }, agent_model.capture_selection(state))
+      :wait()
 
     assert.same({ mode = 'plan', model = 'custom/chosen', variant = 'high' }, selected)
-    config_file.get_opencode_agents:revert()
   end)
 
   it('rejects session selection when no primary agent is available', function()
-    stub(config_file, 'get_opencode_agents').returns(Promise.new():resolve({}))
+    local connection = {
+      operations = {
+        list_primary_agents = function()
+          return Promise.new():resolve({})
+        end,
+      },
+    }
 
     local ok, err = pcall(function()
-      agent_model.resolve_session_selection():wait()
+      agent_model.resolve_session_selection(connection, { directory = '/A' }, { mode_models = {} }):wait()
     end)
 
-    config_file.get_opencode_agents:revert()
     assert.is_false(ok)
     assert.matches('Cannot resolve session agent', tostring(err))
   end)

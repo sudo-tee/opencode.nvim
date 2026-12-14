@@ -628,6 +628,15 @@ function M.pcall_trace(fn, ...)
   end, ...)
 end
 
+---@param path string
+---@return boolean
+function M.is_absolute_path(path)
+  if vim.fn.has('win32') == 1 then
+    return path:match('^%a:[/\\]') ~= nil or path:match('^[/\\][/\\]') ~= nil
+  end
+  return path:sub(1, 1) == '/'
+end
+
 function M.is_path_in_cwd(path)
   local cwd = vim.fn.simplify(vim.fn.getcwd())
   local cwd_prefix = cwd == '/' and cwd or (cwd .. '/')

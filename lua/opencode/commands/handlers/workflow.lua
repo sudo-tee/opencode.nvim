@@ -36,25 +36,17 @@ local function join_args(args)
 end
 
 ---@param prompt string
----@param opts SendMessageOpts
-local function run_with_opts(prompt, opts)
-  return session_runtime.open(opts):and_then(function()
-    return require('opencode.services.messaging').send_message(prompt, opts)
-  end)
-end
-
----@param prompt string
 ---@param opts? SendMessageOpts
 function M.actions.run(prompt, opts)
   opts = vim.tbl_deep_extend('force', { new_session = false, focus = 'output' }, opts or {})
-  return run_with_opts(prompt, opts)
+  return require('opencode.services.messaging').send_message(prompt, opts)
 end
 
 ---@param prompt string
 ---@param opts? SendMessageOpts
 function M.actions.run_new_session(prompt, opts)
   opts = vim.tbl_deep_extend('force', { new_session = true, focus = 'output' }, opts or {})
-  return run_with_opts(prompt, opts)
+  return require('opencode.services.messaging').send_message(prompt, opts)
 end
 
 ---@param skill string|table
@@ -63,12 +55,12 @@ M.actions.run_skill = Promise.async(function(skill, prompt, invocation)
   local messaging = require('opencode.services.messaging')
   invocation = invocation or messaging.capture_submission()
   local target = invocation.target
+  local opened
   if not target.tab_id and not target.session then
-    local opened = session_runtime.open_skill_target():await()
+    opened = session_runtime.open_target({ new_session = false, focus = 'output' }, target.location):await()
     if not opened then
       return false
     end
-    invocation.target = opened
     if type(skill) == 'table' then
       skill = skill.name
     end
@@ -78,7 +70,7 @@ M.actions.run_skill = Promise.async(function(skill, prompt, invocation)
   then
     session_runtime.open({ new_session = false, focus = 'output' }):await()
   end
-  return messaging.run_skill(skill, prompt, invocation):await()
+  return messaging.run_skill(skill, prompt, invocation, opened):await()
 end)
 
 ---@param debug_action string

@@ -138,36 +138,26 @@ local function resolve_skill(lease, skill, target)
   error('Unknown skill: ' .. skill)
 end
 
----@return OpencodeSubmissionTarget
-local function selected_target()
-  local session = state.active_session
-  local observation = state.session.active_observation()
-  local fact = observation and observation:read().session
-  return {
-    tab_id = state.active_session_tab,
-    session = session,
-    connection = state.opencode_server,
-    location = fact and fact.location or session and session.location or {
-      directory = state.current_cwd or vim.fn.getcwd(),
-    },
-  }
-end
-
 ---@param opts? SendMessageOpts
 function M.capture_submission(opts)
-  local target = selected_target()
   local send_opts = vim.deepcopy(opts or {})
-  send_opts.context = vim.tbl_deep_extend('force', {}, state.current_context_config or {}, send_opts.context or {})
-  local submission_context = context.ChatContext.submission_snapshot(send_opts.context)
+  local target = state.session.submission_target(send_opts.new_session)
+  local explicit_context = config.normalize_context(send_opts.context)
+  local previous = target.session and state.last_sent_context and vim.deepcopy(state.last_sent_context)
+  local submission_context = context.ChatContext.submission_snapshot(explicit_context, send_opts.new_session)
   submission_context.review_comments = vim.tbl_filter(function(comment)
     return target.session and comment.session_id == target.session.id
   end, submission_context.review_comments or {})
+  local editor = context.ChatContext.capture_message(submission_context, explicit_context, nil, previous, target)
+  -- Only the unmigrated context switches persist after a command invocation.
+  explicit_context.providers = nil
+  send_opts.context = explicit_context
   return {
     target = target,
     opts = send_opts,
     context = submission_context,
-    editor = context.ChatContext.capture_message(submission_context, send_opts.context),
-    previous = state.last_sent_context and vim.deepcopy(state.last_sent_context),
+    editor = editor,
+    previous = previous,
     selected = agent_model.capture_selection(state),
   }
 end
@@ -188,8 +178,19 @@ local function acquire_target(target, choices)
     :await()
 end
 
-local function run_submission(input, prompt, skill)
-  local target = input.target
+local function run_submission(input, prompt, skill, opened)
+  local captured = input.target
+  local target = opened or captured
+  if
+    opened
+    and (
+      (captured.connection and captured.connection ~= opened.connection)
+      or (captured.session and captured.session.id ~= (opened.session and opened.session.id))
+      or captured.location.directory ~= opened.location.directory
+    )
+  then
+    return false
+  end
   local tab_id, session = target.tab_id, target.session
   local connection = state.opencode_server
   local activate_only = skill
@@ -244,6 +245,9 @@ local function run_submission(input, prompt, skill)
       return false
     end
 
+    if session_fact.location and session_fact.location.directory ~= captured.location.directory then
+      return false
+    end
     if session_fact.parentID and config.child_readonly then
       return false
     end
@@ -259,8 +263,10 @@ local function run_submission(input, prompt, skill)
     local send_opts = input.opts
     observation:validate_message_options(send_opts, config.default_system_prompt)
     if session and (not tab_id or session_tabs.active_id() == tab_id) and owns_session(nil, session.id) then
-      if not skill then
-        state.context.set_current_context_config(send_opts.context)
+      if not skill and next(send_opts.context) then
+        state.context.set_current_context_config(
+          vim.tbl_deep_extend('force', {}, state.current_context_config or {}, send_opts.context)
+        )
       end
       context.load()
       if tab_id then
@@ -287,14 +293,22 @@ local function run_submission(input, prompt, skill)
 end
 
 M.send_message = Promise.async(function(prompt, opts)
-  return run_submission(M.capture_submission(opts), prompt)
+  local input = M.capture_submission(opts)
+  if opts and opts.new_session ~= nil then
+    local opened = session_runtime.open_target(opts, input.target.location):await()
+    if not opened then
+      return false
+    end
+    return run_submission(input, prompt, nil, opened)
+  end
+  return run_submission(input, prompt)
 end)
 
 ---@param skill string|table Name or entry from the invocation target's catalog
 ---@param prompt? string User instructions; omitted or empty activates the skill directly
 --- Resolves after activation or prompt completion; rejects on catalog/activation failure.
-M.run_skill = Promise.async(function(skill, prompt, invocation)
-  return run_submission(invocation or M.capture_submission(), prompt or '', skill)
+M.run_skill = Promise.async(function(skill, prompt, invocation, opened)
+  return run_submission(invocation or M.capture_submission(), prompt or '', skill, opened)
 end)
 
 ---Send a catalog-resolved user command, materializing a draft only when executing it.

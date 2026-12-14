@@ -1,5 +1,6 @@
 local config = require('opencode.config')
 local context = require('opencode.context')
+local providers = require('opencode.context.providers')
 local icons = require('opencode.ui.icons')
 local Promise = require('opencode.promise')
 
@@ -36,55 +37,10 @@ local function create_context_item(name, type, available, documentation, icon, a
   }
 end
 
-local function format_diagnostics(diagnostics)
-  if context.is_context_enabled('diagnostics') == false then
-    return 'Enable diagnostics context.'
-  end
-  if not diagnostics or #diagnostics == 0 then
-    return 'No diagnostics available.'
-  end
-
-  local by_severity = { Error = {}, Warning = {}, Info = {}, Hint = {} }
-  for _, diag in ipairs(diagnostics) do
-    local severity = diag.severity
-    local key = severity == 1 and 'Error' or severity == 2 and 'Warning' or severity == 3 and 'Info' or 'Hint'
-    table.insert(by_severity[key], diag)
-  end
-
-  local summary = {}
-  for key, items in pairs(by_severity) do
-    if #items > 0 then
-      table.insert(summary, string.format('%d %s%s', #items, key, #items > 1 and 's' or ''))
-    end
-  end
-  return table.concat(summary, ', ')
-end
-
 local function format_selection(selection)
   local lang = (selection.file and selection.file.extension) or ''
   local content = selection.content or ''
   return string.format('```%s\n%s\n```', lang, content)
-end
-
----@param cursor_data? OpencodeContextCursorData
----@return string
-local function format_cursor_data(cursor_data)
-  if context.is_context_enabled('cursor_data') == false then
-    return 'Enable cursor data context.'
-  end
-  if not cursor_data or vim.tbl_isempty(cursor_data) then
-    return 'No cursor data available.'
-  end
-
-  local filetype = context.get_context().current_file and context.get_context().current_file.extension or ''
-  local content = cursor_data.line_content or ''
-  return string.format(
-    'Line: %s\nColumn: %s\n```%s\n%s\n```',
-    tostring(cursor_data.line or 'N/A'),
-    tostring(cursor_data.column or 'N/A'),
-    filetype,
-    content
-  )
 end
 
 ---@param ctx OpencodeContext
@@ -211,28 +167,6 @@ local function add_subagents_items(ctx)
   return items
 end
 
----@param ctx OpencodeContext
----@return CompletionItem
-local function add_diagnostics_item(ctx)
-  return create_context_item(
-    'Diagnostics',
-    'diagnostics',
-    context.is_context_enabled('diagnostics'),
-    format_diagnostics(ctx.linter_errors)
-  )
-end
-
----@param ctx OpencodeContext
----@return CompletionItem
-local function add_cursor_data_item(ctx)
-  return create_context_item(
-    'Cursor Data',
-    'cursor_data',
-    context.is_context_enabled('cursor_data'),
-    format_cursor_data(ctx.cursor_data)
-  )
-end
-
 --- Remove the inserted completion text from the input buffer
 ---@param item CompletionItem
 local function remove_inserted_text(item)
@@ -275,11 +209,17 @@ local context_source = {
 
     local ctx = context.get_context()
 
-    local items = {
-      add_current_file_item(ctx),
-      add_diagnostics_item(ctx),
-      add_cursor_data_item(ctx),
-    }
+    local items = { add_current_file_item(ctx) }
+    for _, group in ipairs(context.ChatContext.preview_providers().groups) do
+      local details = {}
+      for _, row in ipairs(group.rows) do
+        details[#details + 1] = row.label .. ' (' .. row.description .. ')' .. (row.body and '\n' .. row.body or '')
+      end
+      local summary = group.error
+        or (#details > 0 and table.concat(details, '\n\n'))
+        or (group.enabled and 'No items' or 'Disabled')
+      items[#items + 1] = create_context_item(group.name, 'providers:' .. group.name, group.enabled, summary)
+    end
     vim.list_extend(items, add_selection_items(ctx))
     vim.list_extend(items, add_review_comment_items(ctx))
     vim.list_extend(items, add_mentioned_files_items(ctx))
@@ -300,7 +240,10 @@ local context_source = {
     end
 
     local type = item.data.type
-    if type ~= 'review_comment_item' then
+    local provider = type:match('^providers:(.+)$')
+    if provider then
+      providers.toggle(provider)
+    elseif type ~= 'review_comment_item' then
       context.toggle_context(type)
     end
 

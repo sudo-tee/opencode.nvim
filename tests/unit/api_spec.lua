@@ -124,7 +124,7 @@ describe('opencode.api', function()
     end)
 
     stub(session_runtime, 'cancel')
-    stub(messaging, 'send_message')
+    stub(messaging, 'send_message').returns(resolved(true))
     stub(ui, 'close_windows')
   end)
 

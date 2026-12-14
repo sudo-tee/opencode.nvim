@@ -13,15 +13,23 @@ what will be sent. Type `#` in insert mode to toggle or remove items.
 | Current file | On | The last code buffer you were in before the panel |
 | Visual selection | On | Added with `<leader>oy`, with file and line numbers |
 | Mentioned files | On | Files added with `@` or `~` |
-| Diagnostics | Warnings and errors | Only those at the cursor or selection |
+| Diagnostics | Warnings and errors | In the explicit range, otherwise on the cursor line; adding a selection to the draft does not narrow diagnostics |
 | Review comments | On | Comments saved in a [session diff](review.md) |
 | Cursor data | Off | Cursor line and 5 lines either side |
 | Entire buffer | Off | Contents of the current buffer |
-| Git diff | Off | Staged changes (`git diff --cached`) |
+| Git diff | Off | The latest staged diff collected for the chat directory; sending does not wait for Git |
 
 Each row has a setting under `context`; see
 [Configuration](configuration.md#context). `context.enabled = false` turns off
-all automatic context.
+all automatic context. Cursor data, diagnostics, and staged diffs use the
+same [context provider API](extensions.md#context-providers) as recipes.
+
+If a chat is pinned to project A while the editor is in B, `:Opencode run`
+uses A's staged diff and `:Opencode run_new` uses B's. The Git recipe prepares
+both in the background, even when attachments are off, so either command can
+request `#git_diff` without waiting for Git. If the target's query has not
+finished, the prompt goes without a diff. An external index change is picked
+up on the next refresh, for example when Neovim regains focus.
 
 ## Add a selection
 
@@ -71,7 +79,11 @@ The plugin avoids sending the same thing twice in a session:
   will be sent with the next prompt.
 - Diagnostics, cursor data, buffer, and git diff are re-sent only when their
   contents change.
-- Mentioned files and selections are sent with every prompt they are in.
+- Selections and explicitly mentioned files go with the prompt they were
+  added to. If a provider supplies a text snapshot with the file's absolute
+  path as its `source`, the snapshot replaces the whole-file attachment,
+  including an explicit `@` mention. The file reference still goes through
+  the prompt guard.
 
 ![Context completion menu with current file, diagnostics, and a selection](https://github.com/user-attachments/assets/1f36af7e-3ddd-4419-999e-0bff4941b3a0)
 

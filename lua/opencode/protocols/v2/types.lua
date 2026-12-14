@@ -228,7 +228,7 @@
 
 ---@class OpencodeV2ContextInput
 ---@field text string
----@field source {kind: 'selection'|'diagnostics'|'cursor'|'buffer'|'git_diff', file_name?: string, range?: string}
+---@field source {kind: 'provider'|'selection'|'review_comment'|'diagnostics'|'cursor'|'buffer'|'git_diff', file_name?: string, range?: string}
 
 ---@class OpencodeV2FileInput
 ---@field media_type string

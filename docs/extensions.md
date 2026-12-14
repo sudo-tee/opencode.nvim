@@ -84,6 +84,55 @@ the command and returns whether it existed.
 
 See [Worktree sessions](recipes/worktree.md) for a practical command.
 
+## Context providers
+
+A recipe can attach information to a main-chat prompt. For example, this
+recipe includes a release target only in chats opened for a particular project:
+
+```lua
+-- lua/my_recipes/release.lua; load with recipes = { 'my_recipes.release' }
+return {
+  setup = function(opencode)
+    opencode.register_context_provider({
+      name = 'release_target',
+      collect = function(ctx)
+        if ctx.cwd ~= '/work/mobile' then
+          return {}
+        end
+        return { { text = 'Release target: Android 16' } }
+      end,
+    })
+  end,
+}
+```
+
+Registration enables the provider by default. Turn it off in the `#` picker
+or set `context.providers.release_target.enabled = false`. A disabled provider
+is not called. Registering the same name twice is an error.
+
+Preview and submission both call `collect(ctx)` synchronously. `ctx.cwd` is
+the target directory: an existing chat uses its bound directory, while
+`:Opencode run_new` uses the editor directory at invocation. `buf`, `win`,
+and `range` describe the editor input when available. `session_id` is the
+session selected at capture time. It is absent for a new chat and when a
+skill is invoked before the panel restores a session.
+A recipe that needs session-specific data should return `{}` without an ID.
+Return the current list each time. For data that takes time to
+compute, run the work in the recipe, store the result there, then call
+`opencode.refresh_context()` to redraw the visible preview. Sending does not
+wait for the recipe's work to finish.
+
+Use `collect(ctx, opts)` if the provider has settings. `opts` contains just
+that provider's options; a command can override a tab setting or configured
+default. For example, `:Opencode run check #info` sends the prompt `check`
+with `info = true` for the diagnostics provider.
+
+An item with `text` sends that text as a snapshot. Its optional `source` is
+the display name; without one the attachment uses the provider name. To send
+a file instead, return its absolute path in `source` and omit `text`. File
+references go through the prompt guard. Either form accepts a `comment` about
+the text or file; a comment by itself has no target.
+
 ## Completion sources
 
 Recipes can add completion sources without modifying built-in sources or the

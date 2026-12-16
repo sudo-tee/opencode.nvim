@@ -7,10 +7,17 @@ local prompt_guard_indicator = require('opencode.ui.prompt_guard_indicator')
 local winbar = require('opencode.ui.winbar')
 local providers = require('opencode.context.providers')
 
-local function format_winbar_text(ctx)
+local function format_winbar_text(ctx, win)
   local segments = {}
-  local function add(icon, text, highlight)
-    local label = (icons.get(icon) .. text):gsub('%%', '%%%%'):gsub('[%c]', ' ')
+  local width = 0
+  local function add(icon, text, highlight, limit)
+    local label = (icons.get(icon) .. text):gsub('[%c]', ' ')
+    local needed = vim.fn.strdisplaywidth(label) + (#segments == 0 and 0 or 3)
+    if limit and width + needed > limit then
+      return
+    end
+    width = width + needed
+    label = label:gsub('%%', '%%%%')
     segments[#segments + 1] = '%#OpencodeContext' .. highlight .. '#' .. label .. '%*'
   end
   local function count(key, items, icon, highlight)
@@ -40,7 +47,12 @@ local function format_winbar_text(ctx)
   end
 
   for _, name in ipairs(providers.names()) do
-    add(providers.is_enabled(name) and 'status_on' or 'status_off', name, 'Selection')
+    add(
+      providers.is_enabled(name) and 'status_on' or 'status_off',
+      name,
+      'Selection',
+      vim.api.nvim_win_get_width(win) - vim.fn.strdisplaywidth(icons.get('guard_on'))
+    )
   end
   return prompt_guard_indicator.get_formatted() .. '%=' .. table.concat(segments, ' %#OpencodeContextBar#|%* ')
 end
@@ -70,7 +82,7 @@ function M.render(windows)
     if not state.ui.is_window_in_current_tab(win) then
       return
     end
-    vim.wo[win].winbar = format_winbar_text(context.get_context())
+    vim.wo[win].winbar = format_winbar_text(context.get_context(), win)
     winbar.update_highlights(win, 'OpencodeContextBar')
   end)
 end

@@ -142,17 +142,28 @@ end
 --- Apply mode and resolve its associated model from config.
 --- No session guards; callers are responsible for validation.
 ---@param mode string
-local apply_mode = Promise.async(function(mode)
+local apply_mode = Promise.async(function(mode, target)
+  local function current()
+    return not target
+      or (
+        target.tab_id == state.active_session_tab
+        and target.connection == state.opencode_server
+        and (target.session and target.session.id) == (state.active_session and state.active_session.id)
+      )
+  end
+  if not current() then
+    return
+  end
   state.model.set_mode(mode)
-  local opencode_config = config_file.get_opencode_config():await() --[[@as OpencodeConfigFile]]
+  local opencode_config = config_file.get_opencode_config(target):await() --[[@as OpencodeConfigFile]]
 
   local model = state.user_mode_model_map[mode] or configured_model(opencode_config, mode)
-  if model then
+  if model and current() then
     state.model.set_model(model)
   end
 end)
 
-M.switch_to_mode = Promise.async(function(mode)
+M.switch_to_mode = Promise.async(function(mode, target, agents)
   local session = active_session_fact()
   if session and session.parentID then
     log.notify('Cannot switch agent in child session', vim.log.levels.WARN)
@@ -164,7 +175,7 @@ M.switch_to_mode = Promise.async(function(mode)
     return false
   end
 
-  local available_agents = config_file.get_opencode_agents():await()
+  local available_agents = agents or config_file.get_opencode_agents(target):await()
 
   if not vim.tbl_contains(available_agents, mode) then
     log.notify(
@@ -174,7 +185,7 @@ M.switch_to_mode = Promise.async(function(mode)
     return false
   end
 
-  apply_mode(mode):await()
+  apply_mode(mode, target):await()
   return true
 end)
 
@@ -296,9 +307,11 @@ end
 ---@param connection OpencodeV1Connection|OpencodeV2Connection
 ---@param location OpencodeLocation
 ---@param choices OpencodeCreationChoices
+---@param mapping? OpencodePathMapping
 ---@return OpencodeSessionSelection
-M.resolve_session_selection = Promise.async(function(connection, location, choices)
-  local target = { connection = connection, location = location }
+M.resolve_session_selection = Promise.async(function(connection, location, choices, mapping)
+  mapping = mapping or util.capture_path_map()
+  local target = { connection = connection, location = location, mapping = mapping }
   local mode = primary_mode(choices.mode, choices.default_mode, config_file.get_opencode_agents(target):await())
   if not mode then
     error('Cannot resolve session agent')
@@ -312,9 +325,7 @@ M.resolve_session_selection = Promise.async(function(connection, location, choic
   end
   if not model then
     model = catalog_default(
-      connection.operations
-        .get_model_catalog(connection, location, util.apply_path_map, util.apply_reverse_path_map)
-        :await()
+      connection.operations.get_model_catalog(connection, location, mapping.to_server, mapping.to_host):await()
     )
   end
   local variant = choices.variant

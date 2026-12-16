@@ -56,10 +56,7 @@ end
 
 function M.toggle(name)
   local enabled = not M.is_enabled(name)
-  state.context.update_current_context_config(function(overrides)
-    overrides.providers = overrides.providers or {}
-    overrides.providers[name] = vim.tbl_extend('force', overrides.providers[name] or {}, { enabled = enabled })
-  end)
+  state.context.update_current_context_config({ providers = { [name] = { enabled = enabled } } })
 end
 
 function M.names()

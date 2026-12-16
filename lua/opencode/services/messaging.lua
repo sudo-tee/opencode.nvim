@@ -1,6 +1,5 @@
 local state = require('opencode.state')
 local context = require('opencode.context')
-local util = require('opencode.util')
 local config = require('opencode.config')
 local config_file = require('opencode.config_file')
 local Promise = require('opencode.promise')
@@ -70,17 +69,29 @@ local function owns_session(tab_id, session_id)
   return owner and id(owner.active_session) == session_id
 end
 
-local function can_submit(lease, target, location_required)
-  local view = lease.observation:read()
-  local fact = view.session
+local function matches_binding(lease, target, location_required)
+  local fact = lease.observation:read().session
   return state.opencode_server == lease.connection
     and lease.connection:is_ready()
     and owns_session(target.tab_id, lease.session.id)
-    and view.sync.session.state == 'current'
     and fact
     and fact.id == lease.session.id
-    and not (fact.parentID and config.child_readonly)
-    and (vim.deep_equal(fact.location, target.location) or (not fact.location and not location_required))
+    and (
+      (fact.location and fact.location.directory == target.server_directory)
+      or (not fact.location and not location_required)
+    )
+end
+
+local function can_submit(lease, target, location_required)
+  local view = lease.observation:read()
+  return matches_binding(lease, target, location_required)
+    and view.sync.session.state == 'current'
+    and not (view.session.parentID and config.child_readonly)
+end
+
+local function owns_target(target)
+  return (not target.connection or target.connection == state.opencode_server)
+    and owns_session(target.tab_id, id(target.session))
 end
 
 local function submit_message(lease, target, input, prompt)
@@ -136,15 +147,16 @@ end
 
 local function resolve_skill(lease, skill, target)
   local connection = lease.connection
-  local location = lease.observation:read().session.location or target.location
+  local location = lease.observation:read().session.location
   if type(skill) ~= 'string' then
-    if connection == target.connection and vim.deep_equal(location, target.location) then
+    if connection == target.connection and (not location or location.directory == target.server_directory) then
       return skill
     end
     skill = skill.name
   end
-  local skills =
-    connection.operations.list_skills(connection, location, util.apply_path_map, util.apply_reverse_path_map):await()
+  local skills = connection.operations
+    .list_skills(connection, target.location, target.mapping.to_server, target.mapping.to_host)
+    :await()
   for _, entry in ipairs(skills) do
     if entry.name == skill then
       return entry
@@ -178,8 +190,7 @@ function M.capture_submission(opts)
 end
 
 ---Collections may overlap. Only an earlier submission to this target delays a decision.
-M.with_submission = Promise.async(function(opts, action)
-  local input = M.capture_submission(opts)
+local with_turn = Promise.async(function(input, action)
   local target = input.target
   local tab = target.tab_id and session_tabs.get(target.tab_id)
   local key = id(target.session) or target.location.directory
@@ -210,13 +221,19 @@ M.with_submission = Promise.async(function(opts, action)
     end
   end
   input.release = release
-  local ok, result = pcall(action, input)
+  local ok, result = pcall(function()
+    return Promise.wrap(action(input)):await()
+  end)
   release()
   if not ok then
     error(result, 0)
   end
   return result
 end)
+
+function M.with_submission(opts, action)
+  return with_turn(M.capture_submission(opts), action)
+end
 
 local function git_worktree(directory)
   local ok, result = pcall(function()
@@ -249,10 +266,49 @@ local function ordered_target(input)
       tab_id = earlier.tab_id,
       session = earlier.session,
       location = restored and earlier.location or captured.location,
+      server_directory = restored and earlier.server_directory or captured.server_directory,
       connection = captured.connection or earlier.connection,
+      mapping = captured.mapping,
     }
   end
   return captured
+end
+
+---Known commands do not collect attachments, but share the prompt's turn and draft binding.
+function M.with_command(invocation, action)
+  local function run(input)
+    local ordered = ordered_target(input)
+    if not ordered or not owns_target(ordered) then
+      return not_sent()
+    end
+    input.target = ordered
+    return action(input)
+  end
+  if invocation then
+    return Promise.spawn(function()
+      return run(invocation)
+    end)
+  end
+  local target = state.session.submission_target()
+  return with_turn(
+    { source = target, target = target, context = {}, selected = agent_model.capture_selection(state) },
+    run
+  )
+end
+
+local function acquire(input, target)
+  local connection = state.opencode_server
+  if not owns_target(target) then
+    not_sent()
+    return nil
+  end
+  local draft = connection
+    and { connection = connection, location = target.location, choices = input.selected, mapping = target.mapping }
+  local lease = session_runtime.ensure_session(target.tab_id, draft):await()
+  if lease then
+    input.bound = vim.tbl_extend('force', target, { session = lease.session, connection = lease.connection })
+  end
+  return lease
 end
 
 local function run_submission(input, prompt, skill, opened)
@@ -302,10 +358,7 @@ local function run_submission(input, prompt, skill, opened)
     return false
   end
   local owner = tab_id and session_tabs.get(tab_id)
-  local function target_current()
-    return (not target.connection or state.opencode_server == target.connection) and owns_session(tab_id, id(session))
-  end
-  if not target_current() then
+  if not owns_target(target) then
     return not_sent()
   end
   if session then
@@ -320,7 +373,7 @@ local function run_submission(input, prompt, skill, opened)
   end
   input.editor, input.capture =
     input.capture(input.previous, input.before and not input.opts.new_session and available), nil
-  if not target_current() then
+  if not owns_target(target) then
     return not_sent()
   end
   if activate_only and ((tab_id and tab_id ~= state.active_session_tab) or not owns_session(nil, id(session))) then
@@ -337,11 +390,7 @@ local function run_submission(input, prompt, skill, opened)
     log.notify(reason or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
     return false
   end
-  if not target_current() then
-    return not_sent()
-  end
-  local draft = connection and { connection = connection, location = target.location, choices = input.selected }
-  local lease = session_runtime.ensure_session(tab_id, draft):await()
+  local lease = acquire(input, target)
   if not lease then
     return false
   end
@@ -363,7 +412,6 @@ local function run_submission(input, prompt, skill, opened)
     end
 
     input.require_location = cross_directory or session_fact.location ~= nil
-    input.bound = vim.tbl_extend('force', target, { session = lease.session, connection = lease.connection })
     if not can_submit(lease, input.bound, input.require_location) then
       return not_sent()
     end
@@ -441,7 +489,7 @@ function M.send_message(prompt, opts, restore_unsent)
         end
         return not_sent()
       end
-      local opened = session_runtime.open_target(opts, input.target.location, source):await()
+      local opened = session_runtime.open_target(opts, input.target, source):await()
       if not opened then
         return false
       end
@@ -469,17 +517,23 @@ end)
 
 ---Send a catalog-resolved user command, materializing a draft only when executing it.
 ---Returns false if no session can be acquired; rejects on request failure.
----@type fun(input: {command: string, arguments: string, model?: string, agent?: string, variant?: string}): Promise<any>
+---@type fun(input: {command: string, arguments: string, model?: string, agent?: string, variant?: string},invocation?:table): Promise<any>
 M.send_user_command = Promise.async(
   ---@return any
-  function(input)
-    local connection = state.opencode_server
-    if not connection or not connection:is_ready() then
-      error('Connection is not ready')
+  function(input, invocation)
+    if not invocation then
+      return M.with_command(nil, function(turn)
+        return M.send_user_command(input, turn)
+      end)
     end
-    local lease = session_runtime.ensure_session():await()
+    local target = invocation.target
+    local lease = acquire(invocation, target)
     if not lease then
       return false
+    end
+    if not matches_binding(lease, target, false) then
+      lease.release()
+      return not_sent()
     end
     -- The server can publish the expanded prompt before the command response arrives.
     -- Without an ID to match it, show sending feedback in the footer only.
@@ -487,17 +541,30 @@ M.send_user_command = Promise.async(
     if lease.connection.protocol == 'v2' then
       finish_request = optimistic.begin_request(lease.observation)
     end
+    local connection, session_id = lease.connection, lease.session.id
     local ok, result = pcall(function()
-      return lease.connection.operations
-        .send_command(
-          lease.connection,
-          lease.session.id,
-          lease.session.location,
-          input,
-          util.apply_path_map,
-          util.apply_reverse_path_map
-        )
-        :await()
+      if connection.protocol == 'v2' then
+        -- V2 may await agent/model updates before issuing the command POST.
+        return connection.operations
+          .send_command(connection, session_id, target.location, input, function()
+            if not matches_binding(lease, target, false) then
+              return not_sent()
+            end
+            invocation.release()
+            return true
+          end)
+          :await()
+      end
+      local request = connection.operations.send_command(
+        connection,
+        session_id,
+        target.location,
+        input,
+        target.mapping.to_server,
+        target.mapping.to_host
+      )
+      invocation.release()
+      return request:await()
     end)
     if finish_request then
       finish_request()

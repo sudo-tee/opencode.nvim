@@ -502,24 +502,10 @@ describe('opencode.api', function()
         state.session.set_active(mk_session('command-session'))
         local original_server = state.opencode_server
         local sent = {}
-        state.jobs.set_server({
-          observe = function()
-            return {
-              watch = function()
-                return function() end
-              end,
-            }
-          end,
-          is_ready = function()
-            return true
-          end,
-          operations = {
-            send_command = function(_, _, _, input)
-              sent[#sent + 1] = input
-              return resolved(true)
-            end,
-          },
-        })
+        require('tests.unit.services_spec_support').mock_connection().operations.send_command = function(_, _, _, input)
+          sent[#sent + 1] = input
+          return resolved(true)
+        end
         local result = workflow.actions.run_user_command('foo')
         commands_pending:resolve({ foo = { agent = 'custom-agent' } })
         vim.wait(50, function()
@@ -557,23 +543,9 @@ describe('opencode.api', function()
 
             local request = Promise.new()
             local original_server = state.opencode_server
-            state.jobs.set_server({
-              observe = function()
-                return {
-                  watch = function()
-                    return function() end
-                  end,
-                }
-              end,
-              is_ready = function()
-                return true
-              end,
-              operations = {
-                send_command = function()
-                  return request
-                end,
-              },
-            })
+            require('tests.unit.services_spec_support').mock_connection().operations.send_command = function()
+              return request
+            end
 
             local result = name == 'review' and workflow.actions.review() or workflow.actions.run_user_command(name)
             vim.wait(100, function()
@@ -621,24 +593,15 @@ describe('opencode.api', function()
 
             local send_command_calls = {}
             local original_server = state.opencode_server
-            state.jobs.set_server({
-              observe = function()
-                return {
-                  watch = function()
-                    return function() end
-                  end,
-                }
-              end,
-              is_ready = function()
-                return true
-              end,
-              operations = {
-                send_command = function(_self, session_id, _location, command_data)
-                  table.insert(send_command_calls, { session_id = session_id, command_data = command_data })
-                  return resolved(true)
-                end,
-              },
-            })
+            require('tests.unit.services_spec_support').mock_connection().operations.send_command = function(
+              _,
+              session_id,
+              _,
+              command_data
+            )
+              table.insert(send_command_calls, { session_id = session_id, command_data = command_data })
+              return resolved(true)
+            end
 
             local slash_commands = slash.get_commands():wait()
             local test_with_model_cmd = find_slash_command(slash_commands, '/test-with-model')

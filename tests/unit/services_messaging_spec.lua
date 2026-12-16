@@ -557,28 +557,30 @@ describe('opencode.services.messaging', function()
         assert.equals(1, skill_calls)
       end)
     end
-    it('dispatches a same-named user command without skill effects', function()
-      local pending = Promise.new()
-      local user_catalog = { ['review-probe'] = { description = 'user command' } }
-      user_commands.returns(pending)
-      local show =
-        stub(require('opencode.commands.handlers.window').actions, 'open_input').returns(Promise.new():resolve(true))
-      local commands = {}
-      connection.operations.send_command = function(_, id, _, params)
-        commands[#commands + 1] = { id, params.command, params.arguments }
-        return Promise.new():resolve(true)
-      end
-      local running = workflow.submit_input_prompt()
-      session_tabs.activate(other)
-      user_commands.returns(Promise.new():resolve(user_catalog))
-      pending:resolve(user_catalog)
-      running:wait()
-      show:revert()
-      assert.same({ { 'target-B', 'review-probe', 'inspect' } }, commands)
-      assert.same({}, submissions)
-      assert.same({}, guard_calls)
-      assert.equals(0, skill_calls)
-    end)
+    for _, switch in ipairs({ 'switch', 'rebind' }) do
+      it('keeps the target of a same-named user command across a catalog wait: ' .. switch, function()
+        local pending = Promise.new()
+        local user_catalog = { ['review-probe'] = { description = 'user command' } }
+        user_commands.returns(pending)
+        local commands = {}
+        connection.operations.send_command = function(_, id, _, params)
+          commands[#commands + 1] = { id, params.command, params.arguments }
+          return Promise.new():resolve(true)
+        end
+        local running = workflow.submit_input_prompt()
+        if switch == 'switch' then
+          session_tabs.activate(other)
+        else
+          state.session.set_active({ id = 'replacement' })
+        end
+        pending:resolve(user_catalog)
+        running:wait()
+        assert.same(switch == 'switch' and { { 'target-A', 'review-probe', 'inspect' } } or {}, commands)
+        assert.same({}, submissions)
+        assert.same({}, guard_calls)
+        assert.equals(0, skill_calls)
+      end)
+    end
 
     it('runs local slash handlers without looking up a remote name', function()
       local registry = require('opencode.services.slash_registry')
@@ -1131,8 +1133,9 @@ describe('opencode.services.messaging', function()
 
     it('executes a user-defined command from a draft through its command handler', function()
       connection.protocol = 'v2'
-      local window = require('opencode.commands.handlers.window')
-      local open = stub(window.actions, 'open_input').returns(Promise.new():resolve(true))
+      local open = stub(require('opencode.services.session_runtime'), 'open_target').returns(
+        Promise.new():resolve(state.session.submission_target())
+      )
       local catalog = stub(config_file, 'get_user_commands').returns(Promise.new():resolve({ review = {} }))
       local request = Promise.new()
       local sent
@@ -1159,6 +1162,81 @@ describe('opencode.services.messaging', function()
       open:revert()
       catalog:revert()
     end)
+
+    for _, rebind in ipairs({ false, true }) do
+      it(
+        'hands the draft from a keyboard command to the next prompt at the command POST, rebound=' .. tostring(rebind),
+        function()
+          local workflow = require('opencode.commands.handlers.workflow').actions
+          local previous_windows = state.windows
+          local buf = vim.api.nvim_create_buf(false, true)
+          local win =
+            vim.api.nvim_open_win(buf, true, { relative = 'editor', row = 0, col = 0, width = 25, height = 2 })
+          state.ui.set_windows({ input_win = win, input_buf = buf })
+          local catalog = stub(config_file, 'get_user_commands').returns(
+            Promise.new():resolve({ probe = { agent = 'build', model = 'test/model' } })
+          )
+          local agents, settings, response = Promise.new(), Promise.new(), Promise.new()
+          local lookup = stub(config_file, 'get_opencode_agents').returns(agents)
+          connection.operations.send_command = require('opencode.protocols.v2.operations').send_command
+          local posted, setting_requested = {}, false
+          local http = stub(require('opencode.transport'), 'request', function(_, req)
+            if req.path:match('/agent$') then
+              setting_requested = true
+              return settings
+            end
+            if req.path:match('/command$') then
+              posted[#posted + 1] = { req.path, vim.json.decode(req.body).text }
+              return response
+            end
+            return Promise.new():resolve({ status = 204, body = '' })
+          end)
+          local submit = observation.submit
+          observation.submit = function(self, req)
+            posted[#posted + 1] = { self:read().session.id, req.text }
+            return submit(self, req)
+          end
+          vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '/probe first' })
+          local first = workflow.submit_input_prompt()
+          assert.is_true(vim.wait(500, function()
+            return #lookup.calls > 0
+          end))
+          vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'second' })
+          workflow.submit_input_prompt():wait()
+          assert.stub(create).was_not_called()
+          agents:resolve({ 'build' })
+          publish_metadata()
+          assert.is_true(vim.wait(500, function()
+            return setting_requested
+          end))
+          assert.same({}, posted)
+          if rebind then
+            state.session.set_active({ id = 'different' })
+          end
+          settings:resolve({ status = 204, body = '' })
+          if not rebind then
+            assert.is_true(vim.wait(500, function()
+              return #posted == 2
+            end))
+            assert.is_false(first:is_resolved())
+          end
+          response:resolve({ status = 204, body = '' })
+          local result = first:wait()
+          http:revert()
+          lookup:revert()
+          catalog:revert()
+          state.ui.set_windows(previous_windows)
+          vim.api.nvim_win_close(win, true)
+          vim.api.nvim_buf_delete(buf, { force = true })
+          assert.equals(not rebind, result)
+          assert.stub(create).was_called(1)
+          assert.same(
+            rebind and {} or { { '/api/session/draft-skill/command', 'first' }, { 'draft-skill', 'second' } },
+            posted
+          )
+        end
+      )
+    end
 
     it('keeps only the server prompt when the command response is lost', function()
       local request = Promise.new()

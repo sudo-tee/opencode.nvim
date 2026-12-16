@@ -44,9 +44,9 @@ end
 ---@param command_name string
 ---@param args string[]|nil
 ---@return any
-local function dispatch_parsed(command_name, args)
+local function dispatch_parsed(command_name, args, execute)
   local parsed = commands.build_parsed_intent(command_name, args or {})
-  return commands.execute_parsed_intent(parsed)
+  return commands.execute_parsed_intent(parsed, execute)
 end
 
 ---@param slash_cmd string
@@ -112,12 +112,10 @@ local function user_command(name, def)
   }
 end
 
-local function list_skills(connection, location)
+local function list_skills(connection, location, mapping)
   local ok, skills = pcall(function()
-    local util = require('opencode.util')
-    return connection.operations
-      .list_skills(connection, location, util.apply_path_map, util.apply_reverse_path_map)
-      :await()
+    mapping = mapping or require('opencode.util').capture_path_map()
+    return connection.operations.list_skills(connection, location, mapping.to_server, mapping.to_host):await()
   end)
   return ok and skills or {}
 end
@@ -175,7 +173,7 @@ M.get_commands = Promise.async(function()
 end)
 
 ---@param command string
-function M.execute_input(command, run_skill, restore_unsent)
+function M.execute_input(command, run_skill, restore_unsent, run_command)
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
 
   local cmd = command:sub(2):match('^%s*(.-)%s*$')
@@ -190,21 +188,26 @@ function M.execute_input(command, run_skill, restore_unsent)
     return M.execute_builtin(slash_name, args)
   end
   local state = require('opencode.state')
-  local directory = state.current_cwd or vim.fn.getcwd()
   return require('opencode.services.messaging').with_submission(nil, function(invocation)
+    local target = invocation.target
     local ok, user_commands = pcall(function()
-      return config_file.get_user_commands(directory):await()
+      return config_file.get_user_commands(target.location.directory, target.connection, target.mapping):await()
     end)
     if not ok then
       restore_unsent()
       error(user_commands, 0)
     end
     if user_commands and user_commands[name] then
-      invocation.release()
-      return user_command(name, user_commands[name]).fn(args)
+      return dispatch_parsed('command', vim.list_extend({ name }, args or {}), function(actual)
+        return run_command(actual[1], vim.list_slice(actual, 2), invocation, user_commands):and_then(function(result)
+          if result == false then
+            restore_unsent(invocation.bound and invocation.bound.session.id)
+          end
+          return result
+        end)
+      end)
     end
-    local target = invocation.target
-    for _, skill in ipairs(list_skills(target.connection or state.opencode_server, target.location)) do
+    for _, skill in ipairs(list_skills(target.connection or state.opencode_server, target.location, target.mapping)) do
       if skill.name == name then
         return Promise.wrap(skill_command(skill, invocation, run_skill).fn(args)):await()
       end

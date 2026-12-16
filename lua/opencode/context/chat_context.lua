@@ -2,7 +2,6 @@ local base_context = require('opencode.context.base_context')
 local providers = require('opencode.context.providers')
 local util = require('opencode.util')
 local state = require('opencode.state')
-local Promise = require('opencode.promise')
 
 local M = {}
 
@@ -586,13 +585,14 @@ function M.capture_message(context_data, context_config, range, target)
   local buf = ctx.buf
   local collect = providers.collect(ctx, context_config)
   local cwd = vim.fn.getcwd()
-  local map = util.capture_path_map(cwd)
+  local map = target.mapping.to_server
   local current = base_context.is_context_enabled('current_file', context_config) and context_data.current_file
   local captured = {
     selections = {},
     comment_files = {},
     auto_review = base_context.is_context_enabled('review_comments', context_config),
     session_id = ctx.session_id,
+    to_host = target.mapping.to_host,
     connection = state.opencode_server,
   }
   for _, comment in ipairs(context_data.review_comments or {}) do
@@ -666,7 +666,7 @@ function M.assemble_message(prompt, captured, previous_context, submission_conte
         if diffs_by_range[end_message] == nil then
           local ok, files = pcall(function()
             return connection.operations
-              .diff_session(connection, comment.session_id, end_message, nil, util.apply_reverse_path_map)
+              .diff_session(connection, comment.session_id, end_message, nil, captured.to_host)
               :await()
           end)
           diffs_by_range[end_message] = ok and files or false
@@ -749,17 +749,5 @@ function M.assemble_message(prompt, captured, previous_context, submission_conte
   end
   return request
 end
-
-M.format_message = Promise.async(function(prompt, opts)
-  opts = opts or {}
-  local explicit = require('opencode.config').normalize_context(opts.context_config)
-  local capture = M.capture_message(
-    opts.submission_context or vim.deepcopy(M.context),
-    explicit,
-    opts.range,
-    state.session.submission_target()
-  )
-  return M.assemble_message(prompt, capture(opts.previous_context), opts.previous_context, opts.submission_context)
-end)
 
 return M

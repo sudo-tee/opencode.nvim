@@ -126,10 +126,111 @@ describe('recipe context providers', function()
     assert.is_nil(vim.wo[win].winhighlight:match('^,'))
     assert.is_true(preview('audit').data.available)
     assert.equals(0, calls)
+    local a = state.session_tabs.current() or state.session_tabs.ensure_current()
+    local enabled = vim.wo[win].winbar
+    picker.on_complete(preview('audit'))
+    assert.is_true(vim.wait(500, function()
+      return vim.wo[win].winbar ~= enabled
+    end))
+    local b = state.session_tabs.create({ id = 'other-toggle-tab' })
+    state.session_tabs.activate(b)
+    state.ui.set_windows({ input_win = win })
+    picker.on_complete(preview('audit'))
+    assert.is_true(vim.wait(500, function()
+      return vim.wo[win].winbar == enabled
+    end))
+    state.session_tabs.activate(a)
+    assert.is_false(preview('audit').data.available)
+    picker.on_complete(preview('audit'))
+    state.session_tabs.remove(b)
     items[1].text = 'at send'
     assert.matches('at send', message().context[1].text)
     state.ui.set_windows(previous_windows)
     assert.equals(1, calls)
+  end)
+
+  for _, change in ipairs({ 'cwd', 'path_map' }) do
+    it('uses the original mount while collecting, creating and sending again after a change to ' .. change, function()
+      local cwd = vim.fn.getcwd()
+      local tabs, old_server = state.session_tabs, state.opencode_server
+      local connection = require('tests.unit.services_spec_support').mock_connection()
+      connection.protocol = 'v2'
+      connection.operations.create_session = require('opencode.protocols.v2.operations').create_session
+      connection.operations.get_config = function()
+        return Promise.new():resolve({ model = 'test/model' })
+      end
+      local created_at, files, observe = nil, {}, connection.observe
+      connection.observe = function(self, ref)
+        local obs = observe(self, ref)
+        obs.submit = function(_, req)
+          files[#files + 1] = req.files[1].server_uri
+          return Promise.new():resolve({ kind = 'reply', completion = Promise.new():resolve({ kind = 'reply' }) })
+        end
+        return obs
+      end
+      local request = require('luassert.stub')(require('opencode.transport'), 'request', function(_, req)
+        created_at = vim.json.decode(req.body).location
+        return Promise.new():resolve({
+          status = 200,
+          body = vim.json.encode({ data = { id = 'mount', location = vim.json.decode(req.body).location } }),
+        })
+      end)
+      local old_map = config.server.path_map
+      config.server.path_map = '/app'
+      tabs.ensure_current()
+      items = Promise.new()
+      context.ChatContext.add_file(file)
+      local sending = messaging.send_message('create')
+      local first_cwd = received.ctx.cwd
+      if change == 'cwd' then
+        vim.fn.chdir(cwd .. '/lua')
+      else
+        config.server.path_map = '/next'
+      end
+      items:resolve({})
+      local first = sending:wait()
+      context.ChatContext.add_file(file)
+      local second = messaging.send_message('bound'):wait()
+      local second_cwd = received.ctx.cwd
+      local server_dir = state.session.active_observation():read().session.location.directory
+      request:revert()
+      config.server.path_map = old_map
+      vim.fn.chdir(cwd)
+      tabs.reset()
+      state.session.clear_active()
+      state.jobs.set_server(old_server)
+      assert.equals('reply', first.kind)
+      assert.equals('reply', second.kind)
+      assert.equals('/app', server_dir)
+      assert.same({ directory = '/app' }, created_at)
+      assert.same({ 'file:///app/Makefile', 'file:///app/Makefile' }, files)
+      assert.same({ vim.fn.getcwd(), vim.fn.getcwd() }, { first_cwd, second_cwd })
+    end)
+  end
+
+  it('keeps the denial and attachments visible when provider names do not fit', function()
+    local tab = state.session_tabs.ensure_current()
+    local previous_windows = state.windows
+    vim.cmd('vsplit')
+    local win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_width(win, 25)
+    state.ui.set_windows({ input_win = win })
+    state.context.set_current_context_config({ current_file = { enabled = true } })
+    context.restore({ current_file = { name = 'Makefile', path = file }, mentioned_files = { file } })
+    tab.prompt_denied = true
+    require('opencode.ui.context_bar').render()
+    assert.is_true(vim.wait(500, function()
+      return vim.wo[win].winbar:find('OpencodeGuardDenied', 1, true) ~= nil
+    end))
+    local text = vim.wo[win].winbar
+    local listed = preview('later source')
+    tab.prompt_denied = nil
+    state.ui.set_windows(previous_windows)
+    vim.api.nvim_win_close(win, true)
+    assert.matches('Makefile', text)
+    assert.matches('%(1%)', text)
+    assert.is_nil(text:find('later source', 1, true))
+    assert.is_true(listed.data.available)
   end)
 
   describe('with a file open in the editor', function()

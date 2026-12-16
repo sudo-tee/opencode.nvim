@@ -31,7 +31,7 @@ describe('git_diff command destinations', function()
     runtime.check_cwd()
     require('opencode.context.derived_recipe').setup(require('opencode'))
     -- Panel opening is the only destination transition; the command captures context before it.
-    open = stub(runtime, 'open_target', function(opts, location)
+    open = stub(runtime, 'open_target', function(opts, invocation)
       if opts.new_session then
         tabs.remove(b)
         state.session.clear_active()
@@ -40,7 +40,7 @@ describe('git_diff command destinations', function()
         end
       end
       local target = state.session.submission_target(opts.new_session)
-      target.location = location
+      target.location = invocation.location
       return Promise.new():resolve(target)
     end)
   end)

@@ -12,119 +12,69 @@ local kind_priority = {
   subagent = 5,
 }
 
----@generic T
----@param name string
----@param type string
----@param available boolean
----@param documentation string|nil
----@param icon string|nil
----@param additional_data? T
----@return CompletionItem
-local function create_context_item(name, type, available, documentation, icon, additional_data, priority)
-  local label = name
-
-  return {
-    label = label,
-    kind = 'context',
-    kind_icon = icon or (available and icons.get('status_on') or icons.get('status_off')),
-    kind_hl = not icon and available and 'OpencodeContextSwitchOn' or nil,
-    detail = name,
-    documentation = documentation or (available and name or 'Enable ' .. name .. ' for this message'),
-    insert_text = '',
-    source_name = 'context',
-    priority = priority or (available and 100 or 200),
-    data = { type = type, name = name, available = available, additional_data = additional_data },
-  }
-end
-
 local function format_selection(selection)
   local lang = (selection.file and selection.file.extension) or ''
-  local content = selection.content or ''
-  return string.format('```%s\n%s\n```', lang, content)
+  return string.format('```%s\n%s\n```', lang, selection.content or '')
 end
 
 ---@param ctx OpencodeContext
----@return CompletionItem
-local function add_current_file_item(ctx)
-  local current_file_available = context.is_context_enabled('current_file')
-  return create_context_item(
+---@return CompletionItem[]
+local function context_items(ctx)
+  local items = {}
+  ---@generic T
+  ---@param name string
+  ---@param type string
+  ---@param available boolean
+  ---@param documentation string|nil
+  ---@param icon? string
+  ---@param additional_data? T
+  local function add(name, type, available, documentation, icon, additional_data)
+    items[#items + 1] = {
+      label = name,
+      kind = 'context',
+      kind_icon = icon or (available and icons.get('status_on') or icons.get('status_off')),
+      kind_hl = not icon and available and 'OpencodeContextSwitchOn' or nil,
+      detail = name,
+      documentation = documentation or (available and name or 'Enable ' .. name .. ' for this message'),
+      insert_text = '',
+      source_name = 'context',
+      priority = kind_priority[type] or (available and 100 or 200),
+      data = { type = type, name = name, available = available, additional_data = additional_data },
+    }
+  end
+
+  add(
     'Current File',
     'current_file',
-    current_file_available,
+    context.is_context_enabled('current_file'),
     string.format('Current file: %s', ctx.current_file and vim.fn.fnamemodify(ctx.current_file.path, ':~:.'))
   )
-end
-
----@param ctx OpencodeContext
----@return CompletionItem[]
-local function add_mentioned_files_items(ctx)
-  local items = {}
-  if context.is_context_enabled('files') and ctx.mentioned_files and #ctx.mentioned_files > 0 then
-    for _, file in ipairs(ctx.mentioned_files) do
-      local filename = vim.fn.fnamemodify(file, ':~:.')
-      table.insert(
-        items,
-        create_context_item(
-          filename,
-          'mentioned_file',
-          true,
-          'Select to remove file ' .. filename,
-          icons.get('file'),
-          { file_path = file },
-          kind_priority.mentioned_file
-        )
-      )
-    end
+  for _, name in ipairs(providers.names()) do
+    local enabled = providers.is_enabled(name)
+    add(name, 'providers:' .. name, enabled, enabled and 'Enabled' or 'Disabled')
   end
-  return items
-end
-
----@param ctx OpencodeContext
----@return CompletionItem[]
-local function add_selection_items(ctx)
-  local items = {
-    create_context_item(
-      'Selection' .. (ctx.selections and #ctx.selections > 0 and string.format(' (%d)', #ctx.selections) or ''),
-      'selection',
-      context.is_context_enabled('selection'),
-      ctx.selections and #ctx.selections > 0 and 'Manage your current selections individually'
-        or 'No selections available.'
-    ),
-  }
-
-  for i, selection in ipairs(ctx.selections or {}) do
+  local selections = ctx.selections or {}
+  add(
+    'Selection' .. (#selections > 0 and string.format(' (%d)', #selections) or ''),
+    'selection',
+    context.is_context_enabled('selection'),
+    #selections > 0 and 'Manage your current selections individually' or 'No selections available.'
+  )
+  for i, selection in ipairs(selections) do
     local label =
       string.format('Selection %d %s (%s)', i, selection.file and selection.file.name or 'Untitled', selection.lines)
-    table.insert(
-      items,
-      create_context_item(
-        label,
-        'selection_item',
-        true,
-        format_selection(selection),
-        icons.get('selection'),
-        selection,
-        kind_priority.selection_item
-      )
-    )
+    add(label, 'selection_item', true, format_selection(selection), icons.get('selection'), selection)
   end
-  return items
-end
-
----@param ctx OpencodeContext
----@return CompletionItem[]
-local function add_review_comment_items(ctx)
-  local items = {
-    create_context_item(
-      'Review comments' .. (#(ctx.review_comments or {}) > 0 and (' (' .. #ctx.review_comments .. ')') or ''),
-      'review_comments',
-      context.is_context_enabled('review_comments'),
-      'Manage review comments'
-    ),
-  }
-  for index, comment in ipairs(ctx.review_comments or {}) do
+  local comments = ctx.review_comments or {}
+  add(
+    'Review comments' .. (#comments > 0 and (' (' .. #comments .. ')') or ''),
+    'review_comments',
+    context.is_context_enabled('review_comments'),
+    'Manage review comments'
+  )
+  for index, comment in ipairs(comments) do
     local status = comment.resolution and comment.resolution.status or 'exact'
-    items[#items + 1] = create_context_item(
+    add(
       ('Comment %d %s:%d-%d (%s)'):format(
         index,
         vim.fn.fnamemodify(comment.file, ':~:.'),
@@ -136,33 +86,17 @@ local function add_review_comment_items(ctx)
       true,
       comment.comment .. '\n\n' .. comment.code,
       icons.get('review_comment'),
-      comment.id,
-      kind_priority.review_comment_item
+      comment.id
     )
   end
-  return items
-end
-
----@param ctx OpencodeContext
----@return CompletionItem[]
-local function add_subagents_items(ctx)
-  if not (context.is_context_enabled('agents') or ctx.mentioned_subagents) then
-    return {}
+  if context.is_context_enabled('files') then
+    for _, file in ipairs(ctx.mentioned_files or {}) do
+      local name = vim.fn.fnamemodify(file, ':~:.')
+      add(name, 'mentioned_file', true, 'Select to remove file ' .. name, icons.get('file'), { file_path = file })
+    end
   end
-  local items = {}
   for _, agent in ipairs(ctx.mentioned_subagents or {}) do
-    table.insert(
-      items,
-      create_context_item(
-        agent .. ' (agent)',
-        'subagent',
-        true,
-        'Select to remove agent ' .. agent,
-        icons.get('agent'),
-        nil,
-        kind_priority.subagent
-      )
-    )
+    add(agent .. ' (agent)', 'subagent', true, 'Select to remove agent ' .. agent, icons.get('agent'))
   end
   return items
 end
@@ -207,17 +141,7 @@ local context_source = {
       return {}
     end
 
-    local ctx = context.get_context()
-
-    local items = { add_current_file_item(ctx) }
-    for _, name in ipairs(providers.names()) do
-      local enabled = providers.is_enabled(name)
-      items[#items + 1] = create_context_item(name, 'providers:' .. name, enabled, enabled and 'Enabled' or 'Disabled')
-    end
-    vim.list_extend(items, add_selection_items(ctx))
-    vim.list_extend(items, add_review_comment_items(ctx))
-    vim.list_extend(items, add_mentioned_files_items(ctx))
-    vim.list_extend(items, add_subagents_items(ctx))
+    local items = context_items(context.get_context())
 
     if #input > 0 then
       items = vim.tbl_filter(function(item)
@@ -259,7 +183,6 @@ local context_source = {
     end)
   end,
   get_trigger_character = function()
-    local config = require('opencode.config')
     return config.get_key_for_function('input_window', 'context_items') or '#'
   end,
 }

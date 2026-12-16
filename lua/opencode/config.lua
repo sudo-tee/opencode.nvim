@@ -434,29 +434,42 @@ local function update_keymap_prefix(prefix, default_prefix)
   end
 end
 
-function M.normalize_context(context)
+function M.normalize_context(context, moved)
   local ctx = vim.deepcopy(context or {})
-  local moved = {}
   for _, name in ipairs({ 'cursor_data', 'diagnostics', 'git_diff' }) do
     if ctx[name] then
       ctx.providers = ctx.providers or {}
       ctx.providers[name] = vim.tbl_deep_extend('force', ctx[name], ctx.providers[name] or {}) --[[@as table]]
       ctx[name] = nil
-      moved[#moved + 1] = 'context.' .. name .. ' -> context.providers.' .. name
+      if moved then
+        moved[name] = 'context.' .. name .. ' -> context.providers.' .. name
+      end
     end
   end
-  return ctx, moved
+  return ctx
 end
 
---- Setup function to initialize or update the configuration
---- @param opts OpencodeConfig
-function M.setup(opts)
-  opts = opts or {}
-  local ctx, moved = M.normalize_context(opts.context)
-  opts = vim.tbl_extend('force', opts, { context = ctx })
-  if #moved > 0 then
-    vim.notify('Deprecated context configuration: ' .. table.concat(moved, ', '), vim.log.levels.WARN)
+--- Resolve aliases within one option source, before applying precedence between sources.
+function M.merge_options(layers)
+  local merged, moved = {}, {}
+  for _, opts in ipairs(layers) do
+    if opts.context then
+      opts = vim.tbl_extend('force', opts, { context = M.normalize_context(opts.context, moved) })
+    end
+    merged = vim.tbl_deep_extend('force', merged, opts) --[[@as table]]
   end
+  if next(moved) then
+    vim.notify(
+      'Deprecated context configuration: ' .. table.concat(vim.fn.sort(vim.tbl_values(moved)), ', '),
+      vim.log.levels.WARN
+    )
+  end
+  return merged --[[@as OpencodeConfig]]
+end
+
+---@param opts? OpencodeConfig
+function M.setup(opts)
+  opts = M.merge_options(opts and { opts } or {})
   M.values = vim.tbl_deep_extend('force', M.values, opts --[[@as OpencodeConfig]])
 
   if opts.default_global_keymaps == false then

@@ -123,23 +123,36 @@ local function map_path(path, path_map, host_cwd)
     end
     return path
   elseif type(path_map) == 'string' then
-    if vim.startswith(path, host_cwd) then
-      local relative_path = path:sub(#host_cwd + 1)
-      if relative_path == '' then
-        return path_map
-      end
-      return path_map .. relative_path
+    local root = host_cwd:gsub('/+$', '')
+    if path == host_cwd then
+      return path_map
+    end
+    if vim.startswith(path, root .. '/') then
+      return path_map:gsub('/+$', '') .. path:sub(#root + 1)
     end
   end
 
   return path
 end
 
+---@class OpencodePathMapping
+---@field to_server OpencodePathMap
+---@field to_host OpencodePathMap
+---@param cwd? string
+---@return OpencodePathMapping
 function M.capture_path_map(cwd)
-  local map = require('opencode.config').server.path_map
-  return function(path)
-    return map_path(path, map, cwd)
-  end
+  local server = require('opencode.config').server
+  local map = server.path_map
+  cwd = cwd or vim.fn.getcwd()
+  local reverse = server.reverse_path_map or (type(map) == 'string' and cwd)
+  return {
+    to_server = function(path)
+      return map_path(path, map, cwd)
+    end,
+    to_host = function(path)
+      return map_path(path, reverse, map)
+    end,
+  }
 end
 
 function M.apply_path_map(path)
@@ -147,22 +160,7 @@ function M.apply_path_map(path)
 end
 
 function M.apply_reverse_path_map(path)
-  if not path then
-    return path
-  end
-
-  local config = require('opencode.config')
-  local reverse_path_map = config.server.reverse_path_map
-
-  if type(reverse_path_map) == 'function' then
-    local ok, result = pcall(reverse_path_map, path)
-    if ok and result then
-      return result
-    end
-    return path
-  end
-
-  return path
+  return M.capture_path_map().to_host(path)
 end
 
 function M.reverse_transform_paths_recursive(data)

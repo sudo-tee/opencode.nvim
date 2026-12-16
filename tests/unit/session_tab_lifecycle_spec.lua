@@ -49,7 +49,6 @@ describe('session tab lifecycle', function()
     state.model.set_model('provider/model')
     state.model.clear_mode()
     replace(context, 'load', nil)
-    replace(context, 'format_message', Promise.new():resolve({}))
     replace(messaging, 'after_run', nil)
 
     local requests = {}

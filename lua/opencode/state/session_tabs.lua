@@ -11,6 +11,7 @@ local renderer_context = require('opencode.ui.renderer.ctx')
 ---@class OpencodeSessionTabRuntime
 ---@field _draft_release? fun() Cancel pending server-session materialization when the tab closes.
 ---@field prompt_denied? boolean Result of the last file guard on this tab.
+---@field mapping? OpencodePathMapping Mapping of the bound session, independent of the foreground cwd.
 ---@field submission_order? OpencodeSubmissionOrder
 ---@field id string Logical panel-tab identifier
 ---@field group string Owning project/server group
@@ -637,7 +638,7 @@ end
 
 ---@param session OpencodeSession|nil
 ---@return OpencodeSessionTabRuntime
-function M.create(session)
+function M.create(session, mapping)
   if session and session.id then
     local existing = M.owner_of(session.id)
     if existing then
@@ -648,6 +649,9 @@ function M.create(session)
 
   local runtime = runtime_from_current(new_id(), false)
   runtime.active_session = normalize_session(session)
+  if runtime.active_session and runtime.active_session.location then
+    runtime.mapping = mapping or require('opencode.util').capture_path_map()
+  end
   runtime.messages = nil
   runtime.current_message = nil
   runtime.pending_permissions = {}
@@ -678,9 +682,10 @@ end
 
 ---@param runtime OpencodeSessionTabRuntime
 ---@param session OpencodeSession|nil
-function M.set_session(runtime, session)
+function M.set_session(runtime, session, mapping)
   if (runtime.active_session and runtime.active_session.id) ~= (session and session.id) then
     runtime.prompt_denied = nil
+    runtime.mapping = session and (mapping or (session.location and require('opencode.util').capture_path_map()))
     if runtime.submission_order and runtime.submission_order.session_id ~= (session and session.id) then
       runtime.submission_order = nil
     end

@@ -2,6 +2,12 @@ local context = require('opencode.context')
 local state = require('opencode.state')
 local assert = require('luassert')
 
+local function assemble(prompt, opts, data)
+  local chat = context.ChatContext
+  local capture = chat.capture_message(data or context.snapshot(), opts or {}, nil, state.session.submission_target())
+  return chat.assemble_message(prompt, capture())
+end
+
 describe('review comment context', function()
   local saved
   local saved_active_session
@@ -85,7 +91,7 @@ describe('review comment context', function()
     base.get_current_buf = function()
       return nil, nil
     end
-    local captured = context.format_message('Please review'):wait()
+    local captured = assemble('Please review')
     base.get_current_buf = original
     assert.equals(1, #captured.context)
     local payload = vim.json.decode(captured.context[1].text)
@@ -137,8 +143,8 @@ describe('review comment context', function()
       return nil, nil
     end
     local config = { review_comments = { enabled = false } }
-    local mentioned = context.format_message(context.review_comment_reference(first.id), config):wait()
-    local partial = context.format_message(context.review_comment_reference(first.id) .. '0', config):wait()
+    local mentioned = assemble(context.review_comment_reference(first.id), config)
+    local partial = assemble(context.review_comment_reference(first.id) .. '0', config)
     base.get_current_buf = original
 
     assert.equals(1, #mentioned.context)
@@ -170,7 +176,7 @@ describe('review comment context', function()
     base.get_current_buf = function()
       return nil, nil
     end
-    local captured = context.format_message('Review'):wait()
+    local captured = assemble('Review')
     base.get_current_buf = original
     vim.fn.delete(path)
     local payload = vim.json.decode(captured.context[1].text)
@@ -201,7 +207,7 @@ describe('review comment context', function()
     base.get_current_buf = function()
       return nil, nil
     end
-    local captured = context.format_message('Review'):wait()
+    local captured = assemble('Review')
     base.get_current_buf = original
     assert.equals(1, #captured.context)
     local payload = vim.json.decode(captured.context[1].text)
@@ -253,12 +259,12 @@ describe('review comment context', function()
       buffer = { enabled = false },
       git_diff = { enabled = false },
     }
-    local with_comment = context.format_message('Review', opts):wait()
+    local with_comment = assemble('Review', opts)
     opts.review_comments.enabled = false
-    local without_comment = context.format_message('Review', opts):wait()
+    local without_comment = assemble('Review', opts)
     opts.review_comments.enabled = true
     comment.file = path .. '.other'
-    local other_file = context.format_message('Review', opts):wait()
+    local other_file = assemble('Review', opts)
     base.get_current_buf = original_get_current_buf
     base.get_current_selection = original_get_current_selection
     vim.fn.delete(path)
@@ -320,40 +326,26 @@ describe('extract_legacy_tag', function()
   end)
 end)
 
-describe('format_message', function()
-  local original_get_context
-  local mock_context
-
+describe('main chat attachments', function()
+  local saved
   before_each(function()
-    mock_context = {
-      current_file = nil,
-      mentioned_files = nil,
-      mentioned_subagents = nil,
-      selections = nil,
-      linter_errors = nil,
-      cursor_data = nil,
-    }
-
-    original_get_context = context.get_context
-
-    context.get_context = function()
-      return mock_context
-    end
+    saved = context.snapshot()
+    context.restore(nil)
   end)
 
   after_each(function()
-    context.get_context = original_get_context
+    context.restore(saved)
   end)
 
   it('returns the frozen submission content shape', function()
-    local input = context.format_message('hello world'):wait()
+    local input = assemble('hello world')
     assert.same({ text = 'hello world', context = {}, files = {}, agents = {} }, input)
   end)
   it('includes mentioned_files and subagents', function()
     local ChatContext = require('opencode.context.chat_context')
     ChatContext.context.mentioned_files = { '/tmp/foo.lua' }
     ChatContext.context.mentioned_subagents = { 'agent1' }
-    local input = context.format_message('prompt @foo.lua @agent1'):wait()
+    local input = assemble('prompt @foo.lua @agent1')
     assert.equals(vim.uri_from_fname(vim.fn.resolve('/tmp/foo.lua')), input.files[1].server_uri)
     assert.is_nil(input.files[1].mention)
     assert.equals('agent1', input.agents[1].name)
@@ -364,7 +356,7 @@ describe('format_message', function()
     local submission = context.snapshot()
     submission.mentioned_files = { '/tmp/demo.MP4' }
 
-    local input = context.format_message('inspect the clip', nil, { submission_context = submission }):wait()
+    local input = assemble('inspect the clip', nil, submission)
 
     assert.equals('video/mp4', input.files[1].media_type)
   end)
@@ -374,7 +366,7 @@ describe('format_message', function()
     local path = '/tmp/a file#1%.lua'
     ChatContext.context.mentioned_files = { path }
 
-    local input = context.format_message('attach file'):wait()
+    local input = assemble('attach file')
 
     assert.equals(vim.uri_from_fname(vim.fn.resolve(path)), input.files[1].server_uri)
     assert.matches('/a%%20file%%231%%25.lua$', input.files[1].server_uri)
@@ -384,7 +376,7 @@ describe('format_message', function()
     local ChatContext = require('opencode.context.chat_context')
     ChatContext.context.mentioned_files = { 'C:\\Users\\test\\a file#1.lua' }
 
-    local input = context.format_message('attach file'):wait()
+    local input = assemble('attach file')
 
     assert.equals('file:///C:/Users/test/a%20file%231.lua', input.files[1].server_uri)
   end)
@@ -405,7 +397,7 @@ describe('format_message', function()
       cursor_data = nil,
       linter_errors = nil,
     }
-    local input = context.format_message(prompt):wait()
+    local input = assemble(prompt)
     ChatContext.context = original_context
 
     assert.same({ start_byte = #'inspect ', end_byte = #'inspect ' + #mention }, input.files[1].mention)
@@ -433,12 +425,10 @@ describe('format_message', function()
       return { path = '/tmp/foo.lua', name = 'foo.lua', extension = 'lua' }
     end
 
-    local input = context
-      .format_message('test prompt', {
-        current_file = { enabled = false },
-        selection = { enabled = true },
-      })
-      :wait()
+    local input = assemble('test prompt', {
+      current_file = { enabled = false },
+      selection = { enabled = true },
+    })
 
     local selection_json = context.decode_json_context(input.context[1].text, 'selection')
     assert.same({}, input.files)
@@ -469,16 +459,14 @@ describe('format_message', function()
       return 1, 1
     end
 
-    local input = context
-      .format_message('follow-up prompt', {
-        current_file = { enabled = false },
-        selection = { enabled = false },
-        diagnostics = { enabled = false },
-        cursor_data = { enabled = false },
-        buffer = { enabled = false },
-        git_diff = { enabled = false },
-      })
-      :wait()
+    local input = assemble('follow-up prompt', {
+      current_file = { enabled = false },
+      selection = { enabled = false },
+      diagnostics = { enabled = false },
+      cursor_data = { enabled = false },
+      buffer = { enabled = false },
+      git_diff = { enabled = false },
+    })
 
     assert.same({}, input.files)
     assert.is_nil(ChatContext.context.current_file.sent_at)
@@ -509,16 +497,14 @@ describe('format_message', function()
       return nil
     end
 
-    local input = context
-      .format_message('inspect selection', {
-        current_file = { enabled = true },
-        selection = { enabled = true },
-        diagnostics = { enabled = false },
-        cursor_data = { enabled = false },
-        buffer = { enabled = false },
-        git_diff = { enabled = false },
-      })
-      :wait()
+    local input = assemble('inspect selection', {
+      current_file = { enabled = true },
+      selection = { enabled = true },
+      diagnostics = { enabled = false },
+      cursor_data = { enabled = false },
+      buffer = { enabled = false },
+      git_diff = { enabled = false },
+    })
 
     assert.same({}, input.files)
     assert.equals('selection', input.context[1].source.kind)
@@ -557,16 +543,14 @@ describe('format_message', function()
       return nil
     end
 
-    local input = context
-      .format_message('inspect selection', {
-        current_file = { enabled = true },
-        selection = { enabled = true },
-        diagnostics = { enabled = false },
-        cursor_data = { enabled = false },
-        buffer = { enabled = false },
-        git_diff = { enabled = false },
-      })
-      :wait()
+    local input = assemble('inspect selection', {
+      current_file = { enabled = true },
+      selection = { enabled = true },
+      diagnostics = { enabled = false },
+      cursor_data = { enabled = false },
+      buffer = { enabled = false },
+      git_diff = { enabled = false },
+    })
 
     assert.equals(vim.uri_from_fname(vim.fn.resolve('/tmp/current.lua')), input.files[1].server_uri)
     assert.equals('selection', input.context[1].source.kind)

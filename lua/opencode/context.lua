@@ -1,7 +1,6 @@
 local util = require('opencode.util')
 local config = require('opencode.config')
 local state = require('opencode.state')
-local Promise = require('opencode.promise')
 
 local ChatContext = require('opencode.context.chat_context')
 local QuickChatContext = require('opencode.context.quick_chat_context')
@@ -16,15 +15,6 @@ local toggleable_context_keys = {
   review_comments = true,
   buffer = true,
 }
-
----@param context_key OpencodeToggleableContextKey
----@return table
-local function ensure_context_state(context_key)
-  local defaults = vim.tbl_get(config, 'context', context_key) or {}
-  return state.context.update_current_context_config(function(current_config)
-    current_config[context_key] = vim.tbl_deep_extend('force', {}, defaults, current_config[context_key] or {})
-  end)[context_key]
-end
 
 M.ChatContext = ChatContext
 M.QuickChatContext = QuickChatContext
@@ -69,18 +59,6 @@ function M.restore(snapshot)
   state.context.set_context_updated_at(vim.uv.now())
 end
 
---- Formats context for main chat interface (new simplified API)
----@param prompt string The user's instruction/prompt
----@param context_config? OpencodeContextConfig Optional context config
----@param opts? { range?: { start: integer, stop: integer } }
----@return table result { parts: table[] }
-M.format_chat_message = function(prompt, context_config, opts)
-  opts = opts or {}
-  opts.context_config = context_config
-  return ChatContext.format_message(prompt, opts)
-end
-
---- Formats context for quick chat interface (new simplified API)
 ---@param prompt string The user's instruction/prompt
 ---@param context_config? OpencodeContextConfig Optional context config
 ---@param opts? { range?: { start: integer, stop: integer } }
@@ -105,8 +83,7 @@ function M.set_context(context_key, enabled)
     return nil
   end
 
-  local context_state = ensure_context_state(context_key)
-  context_state.enabled = enabled
+  state.context.update_current_context_config({ [context_key] = { enabled = enabled } })
 
   M.load()
 
@@ -247,19 +224,6 @@ end
 function M.unload_attachments()
   ChatContext.unload_attachments()
 end
-
----@param prompt string
----@param opts? OpencodeContextConfig|nil
----@param tracking? { previous_context?: OpencodeContext, submission_context?: OpencodeContext }
----@return table
-M.format_message = Promise.async(function(prompt, opts, tracking)
-  tracking = tracking or {}
-  return ChatContext.format_message(prompt, {
-    context_config = opts,
-    previous_context = tracking.previous_context,
-    submission_context = tracking.submission_context,
-  }):await()
-end)
 
 ---@param text string
 ---@param context_type string|nil

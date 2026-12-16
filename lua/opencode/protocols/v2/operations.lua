@@ -407,7 +407,7 @@ end
 ---@param session_id string
 ---@param _location? OpencodeLocation
 ---@param input OpencodeV2CommandInput
-function M.send_command(connection, session_id, _location, input)
+function M.send_command(connection, session_id, _location, input, dispatch)
   return Promise.async(function()
     if input.agent then
       M.set_session_agent(connection, session_id, input.agent):await()
@@ -422,6 +422,9 @@ function M.send_command(connection, session_id, _location, input)
         id = model_id,
         variant = input.variant,
       }):await()
+    end
+    if dispatch and not dispatch() then
+      return false
     end
     return empty_request(connection, 'V2 send_command', 'POST', '/api/session/' .. session_id .. '/command', {
       name = input.command,

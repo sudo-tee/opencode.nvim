@@ -407,7 +407,8 @@
 ---@field [string] string[]
 
 ---@class OpencodeConfigModule
----@field normalize_context fun(context?:table):table,string[]
+---@field normalize_context fun(context?:table,moved?:table<string,string>):table
+---@field merge_options fun(layers:OpencodeConfig[]):OpencodeConfig
 ---@field defaults OpencodeConfig
 ---@field values OpencodeConfig
 ---@field setup fun(opts?: OpencodeConfig): nil

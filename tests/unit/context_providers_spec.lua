@@ -95,7 +95,9 @@ describe('recipe context providers', function()
   end)
 
   it('opens the picker and redraws the bar without collecting', function()
-    local win = vim.api.nvim_get_current_win()
+    -- Narrow bars intentionally omit provider names that do not fit.
+    local win, columns = vim.api.nvim_get_current_win(), vim.o.columns
+    vim.o.columns = 120
     local previous_windows = state.windows
     state.ui.set_windows({ input_win = win })
     items = { { source = 'first%name', text = 'first' } }
@@ -130,6 +132,7 @@ describe('recipe context providers', function()
     assert.is_nil(received.ctx.session_id)
     assert.is_nil(received.ctx.buf)
     state.ui.set_windows(previous_windows)
+    vim.o.columns = columns
     assert.equals(1, calls)
   end)
 

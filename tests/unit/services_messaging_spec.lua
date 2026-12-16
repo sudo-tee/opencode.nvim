@@ -801,7 +801,8 @@ describe('opencode.services.messaging', function()
           else
             assert.is_nil(session_tabs.get(temporary))
           end
-          assert.same({ { new and 'fresh' or 'target-A', 'inspect', cwd .. '/Makefile' } }, submissions)
+          local label = vim.fn.fnamemodify(cwd .. '/Makefile', ':~')
+          assert.same({ { new and 'fresh' or 'target-A', 'inspect', label } }, submissions)
           assert.same({ { cwd .. '/Makefile' } }, guard_calls)
           assert.same(
             { { text = '```\nunbound/Makefile\n```', source = { kind = 'provider', file_name = name } } },

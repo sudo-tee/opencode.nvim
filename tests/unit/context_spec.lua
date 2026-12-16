@@ -352,55 +352,18 @@ describe('main chat attachments', function()
     assert.same({ start_byte = 16, end_byte = 23 }, input.agents[1].mention)
   end)
 
-  it('captures the video MIME type for mentioned MP4 files', function()
-    local submission = context.snapshot()
-    submission.mentioned_files = { '/tmp/demo.MP4' }
-
-    local input = assemble('inspect the clip', nil, submission)
-
-    assert.equals('video/mp4', input.files[1].media_type)
-  end)
-
-  it('encodes mentioned file paths as absolute file URIs', function()
-    local ChatContext = require('opencode.context.chat_context')
-    local path = '/tmp/a file#1%.lua'
-    ChatContext.context.mentioned_files = { path }
-
-    local input = assemble('attach file')
-
-    assert.equals(vim.uri_from_fname(vim.fn.resolve(path)), input.files[1].server_uri)
-    assert.matches('/a%%20file%%231%%25.lua$', input.files[1].server_uri)
-  end)
-
-  it('converts Windows attachment paths to drive-letter file URIs', function()
-    local ChatContext = require('opencode.context.chat_context')
-    ChatContext.context.mentioned_files = { 'C:\\Users\\test\\a file#1.lua' }
-
-    local input = assemble('attach file')
-
-    assert.equals('file:///C:/Users/test/a%20file%231.lua', input.files[1].server_uri)
-  end)
-
-  it('captures pasted image mentions by basename', function()
-    local ChatContext = require('opencode.context.chat_context')
-    local original_context = ChatContext.context
+  it('keeps each file URI, media type and pasted-image mention on the right attachment', function()
     local image_name = 'pasted_image_20260921_131341.png'
-    local image_path = '/tmp/' .. image_name
     local mention = '@' .. image_name
-    local prompt = 'inspect ' .. mention
-
-    ChatContext.context = {
-      mentioned_files = { image_path },
-      mentioned_subagents = {},
-      selections = {},
-      current_file = nil,
-      cursor_data = nil,
-      linter_errors = nil,
-    }
-    local input = assemble(prompt)
-    ChatContext.context = original_context
-
-    assert.same({ start_byte = #'inspect ', end_byte = #'inspect ' + #mention }, input.files[1].mention)
+    local path = '/tmp/a file#1%.lua'
+    local files = assemble('inspect ' .. mention, nil, {
+      mentioned_files = { '/tmp/demo.MP4', path, 'C:\\Users\\test\\a file#1.lua', '/tmp/' .. image_name },
+    }).files
+    assert.equals('video/mp4', files[1].media_type)
+    assert.equals(vim.uri_from_fname(vim.fn.resolve(path)), files[2].server_uri)
+    assert.matches('/a%%20file%%231%%25.lua$', files[2].server_uri)
+    assert.equals('file:///C:/Users/test/a%20file%231.lua', files[3].server_uri)
+    assert.same({ start_byte = #'inspect ', end_byte = #'inspect ' + #mention }, files[4].mention)
   end)
 
   it('includes selection even when current_file context is disabled', function()
@@ -441,123 +404,24 @@ describe('main chat attachments', function()
     BaseContext.get_current_file_for_selection = original_get_current_file_for_selection
   end)
 
-  it('does not include current_file when disabled even if stale current_file exists', function()
-    local ChatContext = require('opencode.context.chat_context')
-    local BaseContext = require('opencode.context.base_context')
-
-    local original_get_current_buf = BaseContext.get_current_buf
-
-    ChatContext.context.current_file = {
-      path = '/tmp/foo.lua',
-      name = 'foo.lua',
-      extension = 'lua',
-      sent_at = nil,
-      sent_at_mtime = nil,
-    }
-
-    BaseContext.get_current_buf = function()
-      return 1, 1
-    end
-
-    local input = assemble('follow-up prompt', {
-      current_file = { enabled = false },
-      selection = { enabled = false },
-      diagnostics = { enabled = false },
-      cursor_data = { enabled = false },
-      buffer = { enabled = false },
-      git_diff = { enabled = false },
-    })
-
-    assert.same({}, input.files)
-    assert.is_nil(ChatContext.context.current_file.sent_at)
-
-    BaseContext.get_current_buf = original_get_current_buf
-  end)
-
-  it('skips the automatic current file when a selection targets it', function()
-    local ChatContext = require('opencode.context.chat_context')
-    local BaseContext = require('opencode.context.base_context')
-    local original_context = ChatContext.context
-    local original_get_current_buf = BaseContext.get_current_buf
-    local original_get_current_selection = BaseContext.get_current_selection
-    local file = { path = '/tmp/current.lua', name = 'current.lua', extension = 'lua' }
-
-    ChatContext.context = {
-      mentioned_files = {},
-      mentioned_subagents = {},
-      selections = { { file = file, content = 'selected()', lines = '4, 4' } },
-      current_file = file,
-      cursor_data = nil,
-      linter_errors = {},
-    }
-    BaseContext.get_current_buf = function()
-      return 1, 1
-    end
-    BaseContext.get_current_selection = function()
-      return nil
-    end
-
-    local input = assemble('inspect selection', {
-      current_file = { enabled = true },
-      selection = { enabled = true },
-      diagnostics = { enabled = false },
-      cursor_data = { enabled = false },
-      buffer = { enabled = false },
-      git_diff = { enabled = false },
-    })
-
-    assert.same({}, input.files)
-    assert.equals('selection', input.context[1].source.kind)
-
-    ChatContext.context = original_context
-    BaseContext.get_current_buf = original_get_current_buf
-    BaseContext.get_current_selection = original_get_current_selection
-  end)
-
-  it('keeps the automatic current file when selections target another file', function()
-    local ChatContext = require('opencode.context.chat_context')
-    local BaseContext = require('opencode.context.base_context')
-    local original_context = ChatContext.context
-    local original_get_current_buf = BaseContext.get_current_buf
-    local original_get_current_selection = BaseContext.get_current_selection
-    local current_file = { path = '/tmp/current.lua', name = 'current.lua', extension = 'lua' }
-
-    ChatContext.context = {
-      mentioned_files = {},
-      mentioned_subagents = {},
-      selections = {
-        {
-          file = { path = '/tmp/other.lua', name = 'other.lua', extension = 'lua' },
-          content = 'selected()',
-          lines = '4, 4',
-        },
-      },
-      current_file = current_file,
-      cursor_data = nil,
-      linter_errors = {},
-    }
-    BaseContext.get_current_buf = function()
-      return 1, 1
-    end
-    BaseContext.get_current_selection = function()
-      return nil
-    end
-
-    local input = assemble('inspect selection', {
-      current_file = { enabled = true },
-      selection = { enabled = true },
-      diagnostics = { enabled = false },
-      cursor_data = { enabled = false },
-      buffer = { enabled = false },
-      git_diff = { enabled = false },
-    })
-
-    assert.equals(vim.uri_from_fname(vim.fn.resolve('/tmp/current.lua')), input.files[1].server_uri)
-    assert.equals('selection', input.context[1].source.kind)
-
-    ChatContext.context = original_context
-    BaseContext.get_current_buf = original_get_current_buf
-    BaseContext.get_current_selection = original_get_current_selection
+  it('attaches the current file only when enabled and not covered by a selection', function()
+    local base = require('opencode.context.base_context')
+    local buf = require('luassert.stub')(base, 'get_current_buf').returns(1, 1)
+    local current = { path = '/tmp/current.lua', name = 'current.lua', extension = 'lua' }
+    local selection = { file = current, content = 'selected()', lines = '4, 4' }
+    local data = { current_file = current, selections = { selection } }
+    local enabled = { current_file = { enabled = true }, selection = { enabled = true } }
+    local covered = assemble('same file', enabled, data)
+    selection.file = { path = '/tmp/other.lua', name = 'other.lua', extension = 'lua' }
+    local separate = assemble('different file', enabled, data)
+    local disabled = assemble('disabled', { current_file = { enabled = false }, selection = { enabled = false } }, data)
+    buf:revert()
+    assert.same({}, covered.files)
+    assert.equals('selection', covered.context[1].source.kind)
+    assert.equals('selection', separate.context[1].source.kind)
+    assert.equals(vim.uri_from_fname(vim.fn.resolve(current.path)), separate.files[1].server_uri)
+    assert.same({}, disabled.files)
+    assert.is_nil(current.sent_at)
   end)
 end)
 

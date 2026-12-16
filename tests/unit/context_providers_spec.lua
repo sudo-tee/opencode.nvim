@@ -94,26 +94,6 @@ describe('recipe context providers', function()
     end
   end)
 
-  it('picks up a newly registered source on the next send and omits it after a # toggle', function()
-    assert.same({}, message().context)
-    assert.is_nil(received.ctx.session_id)
-    assert.is_nil(received.ctx.buf)
-    local invoked = 0
-    opencode.register_context_provider({
-      name = 'new source',
-      collect = function()
-        invoked = invoked + 1
-        return { { text = 'new attachment' } }
-      end,
-    })
-    assert.equals('new source', message().context[1].source.file_name)
-    picker.on_complete(preview('new source'))
-    local before = invoked
-    assert.same({}, message().context)
-    assert.equals(before, invoked)
-    config.context.providers['new source'] = { enabled = false }
-  end)
-
   it('opens the picker and redraws the bar without collecting', function()
     local win = vim.api.nvim_get_current_win()
     local previous_windows = state.windows
@@ -141,10 +121,14 @@ describe('recipe context providers', function()
     end))
     state.session_tabs.activate(a)
     assert.is_false(preview('audit').data.available)
+    assert.same({}, message().context)
+    assert.equals(0, calls)
     picker.on_complete(preview('audit'))
     state.session_tabs.remove(b)
     items[1].text = 'at send'
     assert.matches('at send', message().context[1].text)
+    assert.is_nil(received.ctx.session_id)
+    assert.is_nil(received.ctx.buf)
     state.ui.set_windows(previous_windows)
     assert.equals(1, calls)
   end)
@@ -172,14 +156,19 @@ describe('recipe context providers', function()
         created_at = vim.json.decode(req.body).location
         return Promise.new():resolve({
           status = 200,
-          body = vim.json.encode({ data = { id = 'mount', location = vim.json.decode(req.body).location } }),
+          body = vim.json.encode({ data = { id = 'mount', location = created_at } }),
         })
       end)
-      local old_map = config.server.path_map
+      local old_map, old_guard = config.server.path_map, config.values.prompt_guard
+      local alias, checks = vim.fn.tempname() .. '.link', {}
+      assert(vim.uv.fs_symlink(file, alias))
+      config.values.prompt_guard = function(paths)
+        checks[#checks + 1] = paths
+        return true
+      end
       config.server.path_map = '/app'
       tabs.ensure_current()
       items = Promise.new()
-      context.ChatContext.add_file(file)
       local sending = messaging.send_message('create')
       local first_cwd = received.ctx.cwd
       if change == 'cwd' then
@@ -187,14 +176,16 @@ describe('recipe context providers', function()
       else
         config.server.path_map = '/next'
       end
-      items:resolve({})
+      items:resolve({ { source = alias }, { source = file }, { source = cwd .. '/README.md' } })
       local first = sending:wait()
+      items = {}
       context.ChatContext.add_file(file)
       local second = messaging.send_message('bound'):wait()
       local second_cwd = received.ctx.cwd
       local server_dir = state.session.active_observation():read().session.location.directory
       request:revert()
-      config.server.path_map = old_map
+      config.server.path_map, config.values.prompt_guard = old_map, old_guard
+      vim.fn.delete(alias)
       vim.fn.chdir(cwd)
       tabs.reset()
       state.session.clear_active()
@@ -203,6 +194,7 @@ describe('recipe context providers', function()
       assert.equals('reply', second.kind)
       assert.equals('/app', server_dir)
       assert.same({ directory = '/app' }, created_at)
+      assert.same({ { alias, file, cwd .. '/README.md' }, { file } }, checks)
       assert.same({ 'file:///app/Makefile', 'file:///app/Makefile' }, files)
       assert.same({ vim.fn.getcwd(), vim.fn.getcwd() }, { first_cwd, second_cwd })
     end)
@@ -367,84 +359,74 @@ describe('recipe context providers', function()
       assert.equals(before, calls)
     end)
 
-    it(
-      'keeps completed sources in registration order through one deadline, including an asynchronous file guard',
-      function()
-        local late, file_query, shared = Promise.new(), Promise.new(), Promise.new()
-        local weak = setmetatable({}, { __mode = 'v' })
-        local reader = Promise.spawn(function()
-          return shared:await()
-        end)
-        opencode.register_context_provider({
-          name = 'shared lookup',
-          collect = function(ctx)
-            weak[1] = ctx
-            return shared
-          end,
-        })
-        local name = 'yielding source'
-        opencode.register_context_provider({
-          name = name,
-          collect = function()
-            late:await()
-            return { { text = 'late' } }
-          end,
-        })
-        opencode.register_context_provider({
-          name = 'denied lookup',
-          collect = function()
-            return Promise.new():reject({ stderr = { 'offline' } })
-          end,
-        })
-        opencode.register_context_provider({
-          name = 'independent',
-          collect = function()
-            return { { text = 'sync' } }
-          end,
-        })
-        items, other = file_query, { { text = 'second' } }
-        local notices, checks, requests = {}, {}, {}
-        local notify = require('luassert.stub')(require('opencode.log'), 'notify', function(msg)
-          notices[#notices + 1] = msg
-        end)
-        config.values.prompt_guard = function(paths)
-          checks[#checks + 1] = paths
-          return true
-        end
-        local submit = observation.submit
-        observation.submit = function(self, req)
-          requests[#requests + 1] = req
-          return submit(self, req)
-        end
-        local sending = messaging.send_message('deadline')
-        file_query:resolve({ { source = file }, { text = 'first' } })
-        sending:wait(3000)
-        collectgarbage('collect')
-        collectgarbage('collect')
-        assert.is_nil(weak[1])
-        assert.equals(1, #shared._coroutines)
-        shared:resolve('still available')
-        assert.equals('still available', reader:wait())
-        late:resolve(true)
-        Promise.delay(1):wait()
-        config.values.prompt_guard = nil
-        notify:revert()
-        for _, registered in ipairs({ name, 'denied lookup', 'independent', 'shared lookup' }) do
-          config.context.providers[registered] = { enabled = false }
-        end
-        assert.same({ { file } }, checks)
-        assert.equals(1, #requests)
-        assert.equals(vim.uri_from_fname(file), requests[1].files[1].server_uri)
-        assert.same(
-          { 'audit', 'later source', 'independent' },
-          vim.tbl_map(function(part)
-            return part.source.file_name
-          end, requests[1].context)
-        )
-        assert.matches('yielding source omitted: timed out', table.concat(notices, '\n'))
-        assert.matches('denied lookup omitted: .*offline', table.concat(notices, '\n'))
+    it('keeps completed sources in order and detaches only this round on timeout', function()
+      local late, first, shared = Promise.new(), Promise.new(), Promise.new()
+      local weak = setmetatable({}, { __mode = 'v' })
+      local reader = Promise.spawn(function()
+        return shared:await()
+      end)
+      opencode.register_context_provider({
+        name = 'shared lookup',
+        collect = function(ctx)
+          weak[1] = ctx
+          return shared
+        end,
+      })
+      local name = 'yielding source'
+      opencode.register_context_provider({
+        name = name,
+        collect = function()
+          late:await()
+          return { { text = 'late' } }
+        end,
+      })
+      opencode.register_context_provider({
+        name = 'denied lookup',
+        collect = function()
+          return Promise.new():reject({ stderr = { 'offline' } })
+        end,
+      })
+      opencode.register_context_provider({
+        name = 'independent',
+        collect = function()
+          return { { text = 'sync' } }
+        end,
+      })
+      items, other = first, { { text = 'second' } }
+      local notices, requests = {}, {}
+      local notify = require('luassert.stub')(require('opencode.log'), 'notify', function(msg)
+        notices[#notices + 1] = msg
+      end)
+      local submit = observation.submit
+      observation.submit = function(self, req)
+        requests[#requests + 1] = req
+        return submit(self, req)
       end
-    )
+      local sending = messaging.send_message('deadline')
+      first:resolve({ { text = 'first' } })
+      sending:wait(3000)
+      collectgarbage('collect')
+      collectgarbage('collect')
+      assert.is_nil(weak[1])
+      assert.equals(1, #shared._coroutines)
+      shared:resolve('still available')
+      assert.equals('still available', reader:wait())
+      late:resolve(true)
+      Promise.delay(1):wait()
+      notify:revert()
+      for _, registered in ipairs({ name, 'denied lookup', 'independent', 'shared lookup' }) do
+        config.context.providers[registered] = { enabled = false }
+      end
+      assert.equals(1, #requests)
+      assert.same(
+        { 'audit', 'later source', 'independent' },
+        vim.tbl_map(function(part)
+          return part.source.file_name
+        end, requests[1].context)
+      )
+      assert.matches('yielding source omitted: timed out', table.concat(notices, '\n'))
+      assert.matches('denied lookup omitted: .*offline', table.concat(notices, '\n'))
+    end)
 
     it('collects a later send immediately but waits to submit until the first admission', function()
       local gate, admission, completion = Promise.new(), Promise.new(), Promise.new()
@@ -545,36 +527,6 @@ describe('recipe context providers', function()
         assert.same({ 'A1', 'B', 'C', 'A2' }, order)
       end
     )
-
-    it('guards a late alias and its resolved host path while retaining the entry mapping', function()
-      local alias = vim.fn.tempname() .. '.link'
-      assert(vim.uv.fs_symlink(file, alias))
-      local cwd, map = vim.fn.getcwd(), config.server.path_map
-      config.server.path_map = '/entry'
-      local gate = Promise.new()
-      items = gate
-      local guard, uri
-      config.values.prompt_guard = function(paths)
-        guard = paths
-        return true
-      end
-      local submit = observation.submit
-      observation.submit = function(self, req)
-        uri = req.files[1].server_uri
-        return submit(self, req)
-      end
-      local sending = messaging.send_message('mapped')
-      vim.fn.chdir(cwd .. '/lua')
-      config.server.path_map = '/changed'
-      gate:resolve({ { source = alias }, { source = file }, { source = cwd .. '/README.md' } })
-      sending:wait()
-      config.server.path_map = map
-      config.values.prompt_guard = nil
-      vim.fn.chdir(cwd)
-      vim.fn.delete(alias)
-      assert.same({ alias, file, cwd .. '/README.md' }, guard)
-      assert.equals(vim.uri_from_fname('/entry/Makefile'), uri)
-    end)
   end)
 
   it('checks external files with the guard even when unchanged; comments change independently', function()

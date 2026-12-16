@@ -479,7 +479,43 @@ describe('opencode.services.messaging', function()
       assert.same({}, guard_calls)
     end)
 
-    for _, change in ipairs({ 'restore', 'external-rebind', 'cross-directory restore' }) do
+    local fixture = vim.fn.resolve(vim.fn.tempname())
+    local root = fixture .. '/project'
+    local nested = root .. '/nested'
+    local linked = root .. '/linked'
+    local function git(...)
+      local result = vim.system({ 'git', ... }):wait()
+      assert.equals(0, result.code, result.stderr)
+    end
+    git('init', '-q', root)
+    git(
+      '-C',
+      root,
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      'initial'
+    )
+    git('-C', root, 'worktree', 'add', '-q', '--detach', linked)
+    git('init', '-q', nested)
+    vim.fn.mkdir(linked .. '/sub', 'p')
+    vim.fn.mkdir(fixture .. '/plain', 'p')
+    for _, case in ipairs({
+      { 'restore', root, root, true },
+      { 'external-rebind', root, root, false },
+      { 'restore to subdirectory', linked, linked .. '/sub', true },
+      { 'run from subdirectory', linked .. '/sub', linked, true },
+      { 'restore to nested repository', root, nested, false },
+      { 'restore to linked worktree', root, linked, false },
+      { 'non-repository directories', fixture, fixture .. '/plain', false },
+      { 'metadata moved', linked .. '/sub', linked, false },
+      { 'missing metadata location', linked .. '/sub', linked, false },
+    }) do
+      local change, invocation, directory, sends = unpack(case)
       it('distinguishes ' .. change .. ' during panel startup', function()
         session_tabs.reset()
         state.session.set_active(nil)
@@ -490,7 +526,12 @@ describe('opencode.services.messaging', function()
         config.ui.restore_tabs_on_startup = true
         local persistence = require('opencode.services.session_tab_persistence')
         local cwd = vim.fn.getcwd()
-        local directory = change == 'cross-directory restore' and cwd .. '/lua' or cwd
+        local run = change == 'run from subdirectory'
+        vim.fn.chdir(invocation)
+        if change ~= 'missing metadata location' then
+          connection:observe({ id = 'target-A' }):read().session.location =
+            { directory = change == 'metadata moved' and invocation or directory }
+        end
         connection.operations.get_session = function(_, id)
           return Promise.new():resolve({ id = id, location = { directory = directory } })
         end
@@ -518,7 +559,11 @@ describe('opencode.services.messaging', function()
             return { { text = (ctx.session_id or 'unbound') .. '/' .. file } }
           end,
         })
-        local running = workflow.run_skill('review-probe', 'inspect')
+        local git_dir, git_tree = vim.env.GIT_DIR, vim.env.GIT_WORK_TREE
+        if change == 'non-repository directories' then
+          vim.env.GIT_DIR, vim.env.GIT_WORK_TREE = root .. '/.git', root
+        end
+        local running = run and workflow.run('inspect') or workflow.run_skill('review-probe', 'inspect')
         local temporary = state.active_session_tab
         if change == 'external-rebind' then
           state.session.set_active({ id = 'target-B' })
@@ -527,6 +572,8 @@ describe('opencode.services.messaging', function()
         state.jobs.set_server(connection)
         startup:resolve(connection)
         local ok, result = pcall(running.wait, running)
+        vim.env.GIT_DIR, vim.env.GIT_WORK_TREE = git_dir, git_tree
+        vim.fn.chdir(cwd)
         sync:revert()
         mode:revert()
         ui:revert()
@@ -536,14 +583,14 @@ describe('opencode.services.messaging', function()
         config.server.url = previous_url
         config.context.providers[name] = { enabled = false }
         assert.is_true(ok, tostring(result))
-        if change == 'restore' then
+        if sends then
           assert.is_nil(session_tabs.get(temporary))
-          assert.same({ { 'target-A', 'inspect', 'Makefile' } }, submissions)
+          assert.same({ { 'target-A', 'inspect', cwd .. '/Makefile' } }, submissions)
           assert.same(
             { { text = '```\nunbound/Makefile\n```', source = { kind = 'provider', file_name = name } } },
             submitted_context
           )
-          assert.equals(1, skill_calls)
+          assert.equals(run and 0 or 1, skill_calls)
         else
           assert.is_false(result)
           if change == 'external-rebind' then
@@ -556,6 +603,7 @@ describe('opencode.services.messaging', function()
         end
       end)
     end
+    vim.fn.delete(fixture, 'rf')
 
     it('resolves the same locked-session skill via workflow and typed slash', function()
       local cwd = vim.fn.getcwd()

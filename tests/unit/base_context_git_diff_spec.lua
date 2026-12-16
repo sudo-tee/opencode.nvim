@@ -19,12 +19,6 @@ describe('Git diff context', function()
     system:revert()
   end)
 
-  it('returns staged changes', function()
-    system.returns(Promise.new():resolve({ stdout = 'staged diff' }))
-    assert.equals('staged diff', staged_diff())
-    assert.stub(system).was_called_with({ 'git', 'diff', '--cached', '--minimal' }, { cwd = vim.fn.getcwd() })
-  end)
-
   it('returns nil for an empty diff', function()
     system.returns(Promise.new():resolve({ stdout = '' }))
     assert.is_nil(staged_diff())
@@ -60,4 +54,25 @@ describe('Git diff context on disk', function()
       return base_context.staged_diff(directory)
     end):wait())
   end)
+
+  for _, driver in ipairs({ 'external', 'textconv' }) do
+    it('reads staged content without invoking ' .. driver, function()
+      local function git(...)
+        assert.equals(0, vim.system({ 'git', ... }, { cwd = directory }):wait().code)
+      end
+      git('init', '-q')
+      if driver == 'textconv' then
+        vim.fn.writefile({ 'note diff=probe' }, directory .. '/.gitattributes')
+        git('config', 'diff.probe.textconv', 'missing-opencode-textconv')
+      else
+        git('config', 'diff.external', 'missing-opencode-external-diff')
+      end
+      vim.fn.writefile({ 'raw staged content' }, directory .. '/note')
+      git('add', 'note')
+      local diff = Promise.spawn(function()
+        return base_context.staged_diff(directory)
+      end):wait()
+      assert.matches('+raw staged content', diff or '', 1, true)
+    end)
+  end
 end)

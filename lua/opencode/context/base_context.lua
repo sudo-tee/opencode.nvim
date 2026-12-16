@@ -210,7 +210,8 @@ end
 function M.staged_diff(directory)
   -- Optional context must not prevent sending from non-repositories or after Git failures.
   local ok, output = pcall(function()
-    return Promise.system({ 'git', 'diff', '--cached', '--minimal' }, { cwd = directory }):await()
+    local command = { 'git', 'diff', '--cached', '--minimal', '--no-ext-diff', '--no-textconv' }
+    return Promise.system(command, { cwd = directory }):await()
   end)
   if not ok or output.stdout == '' then
     return nil

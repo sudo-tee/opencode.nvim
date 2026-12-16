@@ -178,6 +178,18 @@ local function acquire_target(target, choices)
     :await()
 end
 
+local function git_worktree(directory)
+  local ok, result = pcall(function()
+    -- GIT_DIR and GIT_WORK_TREE inherited from the editor must not override either directory.
+    return Promise.system({ 'git', 'rev-parse', '--show-toplevel' }, {
+      cwd = directory,
+      clear_env = true,
+      env = { PATH = vim.env.PATH },
+    }):await()
+  end)
+  return ok and result.stdout
+end
+
 local function run_submission(input, prompt, skill, opened)
   local captured = input.target
   local target = opened or captured
@@ -186,10 +198,19 @@ local function run_submission(input, prompt, skill, opened)
     and (
       (captured.connection and captured.connection ~= opened.connection)
       or (captured.session and captured.session.id ~= (opened.session and opened.session.id))
-      or captured.location.directory ~= opened.location.directory
     )
   then
     return false
+  end
+  local cross_directory = captured.location.directory ~= target.location.directory
+  if cross_directory then
+    if captured.tab_id or captured.session or not target.session or input.opts.new_session then
+      return false
+    end
+    local root = git_worktree(captured.location.directory)
+    if not root or root ~= git_worktree(target.location.directory) then
+      return false
+    end
   end
   local tab_id, session = target.tab_id, target.session
   local connection = state.opencode_server
@@ -245,7 +266,10 @@ local function run_submission(input, prompt, skill, opened)
       return false
     end
 
-    if session_fact.location and session_fact.location.directory ~= captured.location.directory then
+    if session_fact.id ~= lease.session.id or (cross_directory and not session_fact.location) then
+      return false
+    end
+    if session_fact.location and session_fact.location.directory ~= target.location.directory then
       return false
     end
     if session_fact.parentID and config.child_readonly then

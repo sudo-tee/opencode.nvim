@@ -95,32 +95,37 @@ describe('recipe context providers', function()
   end)
 
   it('opens the picker and redraws the bar without collecting', function()
+    -- Store notifications and the resulting bar render run on successive scheduler turns.
+    local function rendered(win)
+      local frame = Promise.new()
+      vim.schedule(function()
+        vim.schedule(function()
+          frame:resolve(vim.wo[win].winbar)
+        end)
+      end)
+      return frame:wait()
+    end
     -- Narrow bars intentionally omit provider names that do not fit.
     local win, columns = vim.api.nvim_get_current_win(), vim.o.columns
+    rendered(win)
     vim.o.columns = 120
     local previous_windows = state.windows
     state.ui.set_windows({ input_win = win })
     items = { { source = 'first%name', text = 'first' } }
     require('opencode.ui.context_bar').render()
-    assert.is_true(vim.wait(500, function()
-      return vim.wo[win].winbar:find('audit', 1, true) ~= nil
-    end))
+    local enabled = rendered(win)
+    assert.matches('audit', enabled, 1, true)
     assert.is_nil(vim.wo[win].winhighlight:match('^,'))
     assert.is_true(preview('audit').data.available)
     assert.equals(0, calls)
     local a = state.session_tabs.current() or state.session_tabs.ensure_current()
-    local enabled = vim.wo[win].winbar
     picker.on_complete(preview('audit'))
-    assert.is_true(vim.wait(500, function()
-      return vim.wo[win].winbar ~= enabled
-    end))
+    assert.not_equals(enabled, rendered(win))
     local b = state.session_tabs.create({ id = 'other-toggle-tab' })
     state.session_tabs.activate(b)
     state.ui.set_windows({ input_win = win })
     picker.on_complete(preview('audit'))
-    assert.is_true(vim.wait(500, function()
-      return vim.wo[win].winbar == enabled
-    end))
+    assert.equals(enabled, rendered(win))
     state.session_tabs.activate(a)
     assert.is_false(preview('audit').data.available)
     assert.same({}, message().context)

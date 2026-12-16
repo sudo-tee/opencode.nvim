@@ -354,31 +354,10 @@ describe('format_message', function()
     ChatContext.context.mentioned_files = { '/tmp/foo.lua' }
     ChatContext.context.mentioned_subagents = { 'agent1' }
     local input = context.format_message('prompt @foo.lua @agent1'):wait()
-    assert.equals('file:///tmp/foo.lua', input.files[1].server_uri)
+    assert.equals(vim.uri_from_fname(vim.fn.resolve('/tmp/foo.lua')), input.files[1].server_uri)
     assert.is_nil(input.files[1].mention)
     assert.equals('agent1', input.agents[1].name)
     assert.same({ start_byte = 16, end_byte = 23 }, input.agents[1].mention)
-  end)
-
-  it('checks each distinct attached path spelling and the current file', function()
-    mock_context.mentioned_files = { '/tmp/foo.lua', '/tmp/foo.lua', '/tmp/./foo.lua' }
-    mock_context.current_file = {
-      path = '/tmp/current.lua',
-      name = 'current.lua',
-      extension = 'lua',
-    }
-
-    local config = require('opencode.config')
-    local previous = config.values.prompt_guard
-    local received
-    config.values.prompt_guard = function(paths)
-      received = paths
-      return false
-    end
-    local allowed = require('opencode.ui.prompt_guard_indicator').get_status()
-    config.values.prompt_guard = previous
-    assert.is_false(allowed)
-    assert.same({ '/tmp/foo.lua', '/tmp/./foo.lua', '/tmp/current.lua' }, received)
   end)
 
   it('captures the video MIME type for mentioned MP4 files', function()
@@ -397,8 +376,8 @@ describe('format_message', function()
 
     local input = context.format_message('attach file'):wait()
 
-    assert.equals(vim.uri_from_fname(require('opencode.util').apply_path_map(path)), input.files[1].server_uri)
-    assert.equals('file:///tmp/a%20file%231%25.lua', input.files[1].server_uri)
+    assert.equals(vim.uri_from_fname(vim.fn.resolve(path)), input.files[1].server_uri)
+    assert.matches('/a%%20file%%231%%25.lua$', input.files[1].server_uri)
   end)
 
   it('converts Windows attachment paths to drive-letter file URIs', function()
@@ -589,7 +568,7 @@ describe('format_message', function()
       })
       :wait()
 
-    assert.equals('file:///tmp/current.lua', input.files[1].server_uri)
+    assert.equals(vim.uri_from_fname(vim.fn.resolve('/tmp/current.lua')), input.files[1].server_uri)
     assert.equals('selection', input.context[1].source.kind)
 
     ChatContext.context = original_context

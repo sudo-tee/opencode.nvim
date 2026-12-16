@@ -1,41 +1,5 @@
 local assert = require('luassert')
-local stub = require('luassert.stub')
 local base_context = require('opencode.context.base_context')
-local Promise = require('opencode.promise')
-
-describe('Git diff context', function()
-  local system
-  local function staged_diff()
-    return Promise.spawn(function()
-      return base_context.staged_diff(vim.fn.getcwd())
-    end):wait()
-  end
-
-  before_each(function()
-    system = stub(Promise, 'system')
-  end)
-
-  after_each(function()
-    system:revert()
-  end)
-
-  it('returns nil for an empty diff', function()
-    system.returns(Promise.new():resolve({ stdout = '' }))
-    assert.is_nil(staged_diff())
-  end)
-
-  it('returns nil when Git rejects', function()
-    system.returns(Promise.new():reject({ code = 129, stderr = 'not a git repository' }))
-    assert.is_nil(staged_diff())
-  end)
-
-  it('returns nil when Git cannot start', function()
-    system.invokes(function()
-      error('Git executable not found')
-    end)
-    assert.is_nil(staged_diff())
-  end)
-end)
 
 describe('Git diff context on disk', function()
   local directory
@@ -49,10 +13,12 @@ describe('Git diff context on disk', function()
     vim.fn.delete(directory, 'rf')
   end)
 
-  it('resolves nil outside a repository', function()
-    assert.is_nil(Promise.spawn(function()
-      return base_context.staged_diff(directory)
-    end):wait())
+  it('rejects a failed Git query with its diagnostic', function()
+    local ok, err = pcall(function()
+      return base_context.staged_diff(directory):wait()
+    end)
+    assert.is_false(ok)
+    assert.not_equals('', err.stderr)
   end)
 
   for _, driver in ipairs({ 'external', 'textconv' }) do
@@ -69,10 +35,15 @@ describe('Git diff context on disk', function()
       end
       vim.fn.writefile({ 'raw staged content' }, directory .. '/note')
       git('add', 'note')
-      local diff = Promise.spawn(function()
-        return base_context.staged_diff(directory)
-      end):wait()
-      assert.matches('+raw staged content', diff or '', 1, true)
+      local index, git_dir, tree = vim.env.GIT_INDEX_FILE, vim.env.GIT_DIR, vim.env.GIT_WORK_TREE
+      vim.env.GIT_INDEX_FILE, vim.env.GIT_DIR, vim.env.GIT_WORK_TREE =
+        directory .. '/wrong-index', vim.fn.getcwd() .. '/.git', vim.fn.getcwd()
+      local ok, diff = pcall(function()
+        return base_context.staged_diff(directory):wait().stdout
+      end)
+      vim.env.GIT_INDEX_FILE, vim.env.GIT_DIR, vim.env.GIT_WORK_TREE = index, git_dir, tree
+      assert.is_true(ok)
+      assert.matches('+raw staged content', diff, 1, true)
     end)
   end
 end)

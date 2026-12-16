@@ -99,9 +99,13 @@ function M.submission_target(new_session)
     target.session = store.get('active_session')
     local observation = M.active_observation()
     local fact = observation and observation:read().session
+    local tab = session_tabs.current()
+    local windows = store.get('windows')
+    local buf = vim.api.nvim_get_current_buf()
+    local in_panel = windows and (buf == windows.input_buf or buf == windows.output_buf)
     target.location = (fact and fact.location)
       or (target.session and target.session.location)
-      or { directory = store.get('current_cwd') or vim.fn.getcwd() }
+      or { directory = (tab and tab.bound_directory) or (in_panel and store.get('current_cwd')) or vim.fn.getcwd() }
   end
   target.location = vim.deepcopy(target.location)
   return target

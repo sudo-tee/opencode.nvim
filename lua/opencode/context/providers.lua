@@ -2,6 +2,7 @@ local config = require('opencode.config')
 local state = require('opencode.state')
 local log = require('opencode.log')
 local util = require('opencode.util')
+local Promise = require('opencode.promise')
 
 local M = {}
 
@@ -23,7 +24,7 @@ local uv = vim.uv
 
 ---@class OpencodeContextProvider
 ---@field name string
----@field collect? fun(ctx:OpencodeProviderContext, opts:table):OpencodeContextProviderItem[]
+---@field collect? fun(ctx:OpencodeProviderContext, opts:table):OpencodeContextProviderItem[]|Promise<OpencodeContextProviderItem[]>
 
 ---@type OpencodeContextProvider[]
 local registered = {}
@@ -61,6 +62,12 @@ function M.toggle(name)
   end)
 end
 
+function M.names()
+  return vim.tbl_map(function(provider)
+    return provider.name
+  end, registered)
+end
+
 ---@param source? string
 ---@return string?
 local function file_path(source)
@@ -69,36 +76,80 @@ local function file_path(source)
   end
 end
 
----@param provider OpencodeContextProvider
----@param ctx OpencodeProviderContext
----@param explicit? OpencodeContextConfig
----@return OpencodeContextProviderItem[]
-local function collect(provider, ctx, explicit)
-  if not provider.collect then
-    return {}
-  end
-  local options = vim.tbl_deep_extend(
-    'force',
-    {},
-    config.context.providers[provider.name] or {},
-    vim.tbl_get(state.current_context_config or {}, 'providers', provider.name) or {},
-    vim.tbl_get(explicit or {}, 'providers', provider.name) or {}
-  )
-  options.enabled = nil
-  local items = provider.collect(vim.deepcopy(ctx), vim.deepcopy(options --[[@as table]]))
+local function validate(items)
   assert(type(items) == 'table' and vim.islist(items), 'expected a list of context items')
   for index, item in ipairs(items) do
     assert(type(item) == 'table', 'invalid item ' .. index)
     for _, key in ipairs({ 'source', 'text', 'comment' }) do
       assert(item[key] == nil or type(item[key]) == 'string', ('item %d: invalid %s'):format(index, key))
     end
-    assert(item.text ~= nil or (item.source and item.source ~= ''), 'item ' .. index .. ': missing source or text')
+    assert(item.text ~= nil or file_path(item.source), 'item ' .. index .. ': expected text or an absolute file path')
     assert(
-      not item.comment or item.text or file_path(item.source),
-      'item ' .. index .. ': comment needs a file or text'
+      item.text ~= '' or (item.source and item.source ~= ''),
+      'item ' .. index .. ': empty snapshot without source'
     )
   end
-  return items
+  return vim.deepcopy(items)
+end
+
+---Start each recipe in its own coroutine; a yielding or late recipe owns only its slot.
+function M.collect(ctx, explicit)
+  -- The launch loop holds one count so an immediate result cannot close the round.
+  local slots, waiting = {}, 1
+  local ready, waiters = Promise.new(), {}
+  local timer = vim.defer_fn(function()
+    Promise.detach(waiters)
+    ready:resolve(true)
+  end, 1000)
+  local function complete()
+    waiting = waiting - 1
+    if waiting == 0 then
+      timer:stop()
+      timer:close()
+      ready:resolve(true)
+    end
+  end
+  for index = 1, #registered do
+    local provider = registered[index]
+    local collect, name = provider.collect, provider.name
+    if collect and M.is_enabled(name, explicit) then
+      local slot = { name = name }
+      slots[#slots + 1] = slot
+      waiting = waiting + 1
+      local options = vim.tbl_deep_extend(
+        'force',
+        {},
+        config.context.providers[name] or {},
+        vim.tbl_get(state.current_context_config or {}, 'providers', name) or {},
+        vim.tbl_get(explicit or {}, 'providers', name) or {}
+      )
+      options.enabled = nil
+      local recipe_ctx = vim.deepcopy(ctx)
+      Promise.spawn(function()
+        local ok, items = pcall(function()
+          local result = collect(recipe_ctx, vim.deepcopy(options --[[@as table]]))
+          if not ready:is_resolved() then
+            return validate(Promise.wrap(result):await(waiters))
+          end
+        end)
+        if ready:is_resolved() then
+          return
+        end
+        if ok then
+          slot.items = items
+        else
+          local reason = type(items) == 'table' and items.stderr or items
+          slot.error = type(reason) == 'string' and reason or vim.inspect(reason)
+        end
+        complete()
+      end)
+    end
+  end
+  complete()
+  return function()
+    ready:await()
+    return slots
+  end
 end
 
 local function body(item)
@@ -113,82 +164,41 @@ local function body(item)
   return fence .. '\n' .. item.text .. '\n' .. fence .. (item.comment and '\n\nComment:\n' .. item.comment or '')
 end
 
----Collect once, then decide against the same accepted snapshot for preview and submission.
----@param ctx OpencodeProviderContext
----@param context_config? OpencodeContextConfig
+---Only submission compares collected values with the last accepted snapshot.
 ---@param previous? table<string,string>
-function M.plan(ctx, context_config, previous)
+function M.plan(slots, previous)
   previous = previous or {}
-  local plan = { groups = {}, parts = {}, files = {}, references = {}, covered = {}, fingerprints = {} }
-  local seen = {}
-  for _, provider in ipairs(registered) do
-    local name = provider.name
-    local group = { name = name, enabled = M.is_enabled(name, context_config), rows = {} }
-    plan.groups[#plan.groups + 1] = group
-    if group.enabled then
-      local ok, items = pcall(collect, provider, ctx, context_config)
-      if not ok then
-        group.error = tostring(items)
-        log.error('Context provider %s: %s', name, group.error)
-      else
-        ---@cast items OpencodeContextProviderItem[]
-        for _, item in ipairs(items) do
-          local label = item.source or name
-          local row = { label = label, body = body(item) }
-          group.rows[#group.rows + 1] = row
-          local key = 'item:'
-            .. vim.fn.sha256(vim.json.encode({ item.source or vim.NIL, item.text or vim.NIL, item.comment or vim.NIL }))
-          local path = file_path(item.source)
-          if item.text and path then
-            plan.covered[path] = true
-          elseif not item.text and path then
-            plan.references[#plan.references + 1] = item.source
-          end
-          if seen[key] then
-            row.status = 'duplicate: ' .. seen[key]
-          else
-            seen[key] = name
-            if row.body then
-              plan.fingerprints[key] = key
-              row.status = previous[key] and 'unchanged' or 'send'
-              if not previous[key] then
-                plan.parts[#plan.parts + 1] = { text = row.body, source = { kind = 'provider', file_name = label } }
-              end
-            end
-            if not item.text then
-              row.path = path
-              row.file_status = 'unavailable'
-            end
-          end
+  local plan = { parts = {}, files = {}, references = {}, covered = {}, fingerprints = {} }
+  for _, slot in ipairs(slots) do
+    if not slot.items then
+      log.notify(('Context provider %s omitted: %s'):format(slot.name, slot.error or 'timed out'), vim.log.levels.WARN)
+    end
+    for _, item in ipairs(slot.items or {}) do
+      local path = file_path(item.source)
+      if path and item.text then
+        plan.covered[path] = true
+      elseif path then
+        plan.references[#plan.references + 1] = item.source
+      end
+      local text = body(item)
+      if text then
+        local key = 'item:'
+          .. vim.fn.sha256(vim.json.encode({ item.source or vim.NIL, item.text or vim.NIL, item.comment or vim.NIL }))
+        if not previous[key] and not plan.fingerprints[key] then
+          plan.parts[#plan.parts + 1] =
+            { text = text, source = { kind = 'provider', file_name = item.source or slot.name } }
         end
+        plan.fingerprints[key] = key
       end
     end
   end
-  local files = {}
-  for _, group in ipairs(plan.groups) do
-    for _, row in ipairs(group.rows) do
-      local path = row.path
-      if path then
-        if plan.covered[path] then
-          row.file_status = 'covered by snapshot'
-        elseif files[path] then
-          row.file_status = 'duplicate: ' .. files[path]
-        else
-          files[path] = group.name
-          local stat = uv.fs_stat(path)
-          if stat and (vim.fn.filereadable(path) == 1 or stat.type == 'directory') then
-            local key = 'file:' .. path
-            local version = ('%d:%d'):format(stat.mtime.sec, stat.mtime.nsec)
-            plan.fingerprints[key] = version
-            row.file_status = previous[key] == version and 'unchanged' or 'send'
-            if previous[key] ~= version then
-              plan.files[path] = true
-            end
-          end
-        end
-      end
-      row.description = row.file_status and (row.file_status .. (row.status and ', comment: ' .. row.status or ''))
-        or row.status
+  for _, source in ipairs(plan.references) do
+    local path = file_path(source) --[[@as string]]
+    local stat = uv.fs_stat(path)
+    if not plan.covered[path] and stat and (stat.type == 'directory' or vim.fn.filereadable(path) == 1) then
+      local key, version = 'file:' .. path, ('%d:%d'):format(stat.mtime.sec, stat.mtime.nsec)
+      plan.fingerprints[key] = version
+      plan.files[path] = previous[key] ~= version
     end
   end
   return plan

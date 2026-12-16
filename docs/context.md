@@ -2,9 +2,8 @@
 
 [Documentation](README.md) / Context
 
-Along with your prompt, the plugin sends editor context: the current file,
-your selection, diagnostics, and so on. The context bar above the input shows
-what will be sent. Type `#` in insert mode to toggle or remove items.
+Type `#` in the input to toggle sources or remove files, selections and review comments.
+The bar and menu show provider switches without running collectors. Attachments are determined at submission.
 
 ## What is included by default?
 
@@ -17,41 +16,26 @@ what will be sent. Type `#` in insert mode to toggle or remove items.
 | Review comments | On | Comments saved in a [session diff](review.md) |
 | Cursor data | Off | Cursor line and 5 lines either side |
 | Entire buffer | Off | Contents of the current buffer |
-| Git diff | Off | The latest staged diff collected for the chat directory; sending does not wait for Git |
+| Git diff | Off | Staged changes only, queried when submitting with Git context enabled |
 
-Each row has a setting under `context`; see
-[Configuration](configuration.md#context). `context.enabled = false` turns off
-all automatic context. Cursor data, diagnostics, and staged diffs use the
-same [context provider API](extensions.md#context-providers) as recipes.
-
-If a chat is pinned to project A while the editor is in B, `:Opencode run`
-uses A's staged diff and `:Opencode run_new` uses B's. The Git recipe prepares
-both in the background, even when attachments are off, so either command can
-request `#git_diff` without waiting for Git. If the target's query has not
-finished, the prompt goes without a diff. An external index change is picked
-up on the next refresh, for example when Neovim regains focus.
+Set [`context.enabled = false`](configuration.md#context) to disable automatic context.
+Cursor data, diagnostics and Git use the [recipe API](extensions.md#context-providers).
+With a chat bound to A and the editor in B, `:Opencode run inspect #git_diff` uses A's
+staged changes. `:Opencode run_new inspect #git_diff` uses B's.
 
 ## Add a selection
 
-Select code in visual mode and press `<leader>oy`. The selection is added to
-the context and the input opens.
+In visual mode, `<leader>oy` attaches the selection and opens the input.
+`<leader>oY` instead pastes a file path and code block into the prompt and leaves you in normal mode.
 
-`<leader>oY` pastes the selection into the prompt itself, as a code block under
-its file path, and leaves you in normal mode. Use it when you want to refer to
-the code in the middle of your sentence.
-
-To add several selections without jumping to the input each time:
+To add several selections without switching windows, use this mapping in `setup`:
 
 ```lua
-require('opencode').setup({
-  keymap = {
-    editor = {
-      ['<leader>oy'] = {
-        'add_visual_selection', { open_input = false }, mode = { 'v' },
-      },
-    },
+keymap = {
+  editor = {
+    ['<leader>oy'] = { 'add_visual_selection', { open_input = false }, mode = { 'v' } },
   },
-})
+},
 ```
 
 If the selection is in the current file, the plugin sends just the selection
@@ -66,24 +50,12 @@ prompt is attached as `video/mp4`.
 
 ![Mention completion menu showing file and agent suggestions after typing @](https://github.com/user-attachments/assets/5a98226e-c784-4ebf-a563-90dde5cc4e2a)
 
-`#` lists everything in the context. From there you can remove a file or
-selection, turn a whole group such as diagnostics on or off, or drop a single
-review comment.
-
 ## What gets re-sent
 
-The plugin avoids sending the same thing twice in a session:
-
-- The current file is sent once, then again only after it changes on disk. In
-  the context bar it is dimmed while it is up to date, and highlighted when it
-  will be sent with the next prompt.
-- Diagnostics, cursor data, buffer, and git diff are re-sent only when their
-  contents change.
-- Selections and explicitly mentioned files go with the prompt they were
-  added to. If a provider supplies a text snapshot with the file's absolute
-  path as its `source`, the snapshot replaces the whole-file attachment,
-  including an explicit `@` mention. The file reference still goes through
-  the prompt guard.
+Within a session, the plugin skips unchanged current files, diagnostics, cursor data,
+buffer contents and staged diffs. Selections and mentioned files go with their prompt.
+A provider snapshot labelled with an absolute file path replaces that whole file,
+even for `@` mentions. The prompt guard still checks the path.
 
 ![Context completion menu with current file, diagnostics, and a selection](https://github.com/user-attachments/assets/1f36af7e-3ddd-4419-999e-0bff4941b3a0)
 
@@ -102,12 +74,9 @@ clipboard images to PNG with ImageMagick.
 
 ## Sensitive files
 
-Check the context bar before sending from a buffer that holds secrets or code
-you may not share with your provider.
+Disable sources that could include sensitive data before sending.
 
-These settings only control what the plugin attaches. The agent can still read
-files through its tools; limit that with OpenCode's permissions. To block
-prompts entirely in some projects, use a
-[prompt guard](extensions.md#prompt-guard).
+Use a [prompt guard](extensions.md#prompt-guard) to block submissions and
+OpenCode permissions to restrict files the agent can read through tools.
 
 Next: [Reviewing changes](review.md) or [Configuration](configuration.md).

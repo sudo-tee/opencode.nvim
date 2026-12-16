@@ -17,6 +17,10 @@ end
 
 local function message(opts)
   local input = messaging.capture_submission(opts)
+  input.previous = state.last_sent_context
+  input.editor = Promise.spawn(function()
+    return input.capture(input.previous)
+  end):wait()
   return context.ChatContext.assemble_message('hello', input.editor, input.previous, input.context), input
 end
 
@@ -75,12 +79,11 @@ describe('recipe context providers', function()
     local windows = vim.fn.has('win32') == 1
     for _, label in ipairs({ [[C:\project\file]], [[\\server\share\file]], 'C:/project/file' }) do
       items = { { source = label, comment = 'a file comment' } }
-      local input = messaging.capture_submission()
+      local _, input = message()
       if windows then
         assert.same(label, input.editor.files[1].path)
       else
         assert.same({}, input.editor.files)
-        assert.matches('comment needs a file or text', preview('audit').documentation)
       end
     end
     for _, label in ipairs({ 'C:relative', 'man:a:b', './file', '~/file' }) do
@@ -111,38 +114,22 @@ describe('recipe context providers', function()
     config.context.providers['new source'] = { enabled = false }
   end)
 
-  it('collects again at each preview and send, but only once per visible redraw', function()
+  it('opens the picker and redraws the bar without collecting', function()
     local win = vim.api.nvim_get_current_win()
     local previous_windows = state.windows
     state.ui.set_windows({ input_win = win })
     items = { { source = 'first%name', text = 'first' } }
-    opencode.refresh_context()
+    require('opencode.ui.context_bar').render()
     assert.is_true(vim.wait(500, function()
-      return vim.wo[win].winbar:find('first%%name', 1, true) ~= nil
+      return vim.wo[win].winbar:find('audit', 1, true) ~= nil
     end))
     assert.is_nil(vim.wo[win].winhighlight:match('^,'))
-    local before = calls
-    items = { { source = 'second', text = 'fresh' } }
-    opencode.refresh_context()
-    opencode.refresh_context()
-    assert.is_true(vim.wait(500, function()
-      return vim.wo[win].winbar:find('second', 1, true) ~= nil
-    end))
-    assert.equals(before + 1, calls)
-    assert.matches('fresh', preview('audit').documentation)
+    assert.is_true(preview('audit').data.available)
+    assert.equals(0, calls)
     items[1].text = 'at send'
     assert.matches('at send', message().context[1].text)
     state.ui.set_windows(previous_windows)
-    local after = calls
-    opencode.refresh_context()
-    local drained = false
-    vim.schedule(function()
-      drained = true
-    end)
-    assert.is_true(vim.wait(500, function()
-      return drained
-    end))
-    assert.equals(after, calls)
+    assert.equals(1, calls)
   end)
 
   describe('with a file open in the editor', function()
@@ -164,20 +151,19 @@ describe('recipe context providers', function()
       vim.fn.delete(path)
     end)
 
-    it('reads the same live visual range for preview and submission, and none in the input buffer', function()
+    it('reads the live visual range only on submission, and none in the input buffer', function()
       state.ui.set_current_code_buf(buf)
       vim.cmd('normal! ggV2j')
       preview('audit')
-      local from_preview = received.ctx.range
-      messaging.capture_submission()
+      assert.equals(0, calls)
+      message()
       local from_send, mode = received.ctx.range, vim.fn.mode()
       vim.cmd('normal! ' .. string.char(27))
       local input = vim.api.nvim_create_buf(false, true)
       vim.api.nvim_set_current_buf(input)
-      preview('audit')
+      message()
       vim.api.nvim_buf_delete(input, { force = true })
-      assert.same({ start = 1, stop = 3 }, from_preview)
-      assert.same(from_preview, from_send)
+      assert.same({ start = 1, stop = 3 }, from_send)
       assert.equals('V', mode)
       assert.is_nil(received.ctx.range)
     end)
@@ -211,32 +197,21 @@ describe('recipe context providers', function()
       context.ChatContext.add_file(path)
       context.ChatContext.add_file(alias)
       context.add_file(file)
-      local function expect_files(count, current)
-        opencode.refresh_context()
-        assert.is_true(vim.wait(500, function()
-          local text = vim.wo[win].winbar
-          local n = tonumber(text:match('%%#OpencodeContextFile#[^%%]*%((%d+)%)')) or 0
-          return n == count and (text:find('%#OpencodeContextCurrentFile#', 1, true) ~= nil) == current
-        end))
-      end
       items = { { source = alias, text = 'excerpt' } }
-      expect_files(1, false)
       local first = message()
       assert.equals(1, #first.files)
       assert.equals(vim.uri_from_fname(file), first.files[1].server_uri)
       items[2] = { source = file, text = 'second excerpt' }
-      expect_files(0, false)
       local second, input = message()
       assert.same({}, second.files)
       assert.equals(2, #second.context)
       state.session.set_last_sent_context(input.context)
       assert.same({}, message().files)
       items = {}
-      expect_files(2, true)
       local third = message()
       vim.fn.delete(alias)
       assert.equals(2, #third.files)
-      assert.equals(vim.uri_from_fname(path), third.files[1].server_uri)
+      assert.equals(vim.uri_from_fname(vim.fn.resolve(path)), third.files[1].server_uri)
     end)
   end)
 
@@ -291,43 +266,213 @@ describe('recipe context providers', function()
       assert.equals(before, calls)
     end)
 
-    it('updates the winbar, # preview and next request on admission, before completion', function()
-      local win = vim.api.nvim_get_current_win()
-      state.ui.set_windows({ input_win = win })
-      items = { { source = 'man:a:b', text = 'a```b', comment = 'why?' }, { text = 'plain' } }
-      other = { vim.deepcopy(items[1]) }
-      local admission, completion = Promise.new(), Promise.new()
-      local requests, submit = {}, observation.submit
+    it(
+      'keeps completed sources in registration order through one deadline, including an asynchronous file guard',
+      function()
+        local late, file_query, shared = Promise.new(), Promise.new(), Promise.new()
+        local weak = setmetatable({}, { __mode = 'v' })
+        local reader = Promise.spawn(function()
+          return shared:await()
+        end)
+        opencode.register_context_provider({
+          name = 'shared lookup',
+          collect = function(ctx)
+            weak[1] = ctx
+            return shared
+          end,
+        })
+        local name = 'yielding source'
+        opencode.register_context_provider({
+          name = name,
+          collect = function()
+            late:await()
+            return { { text = 'late' } }
+          end,
+        })
+        opencode.register_context_provider({
+          name = 'denied lookup',
+          collect = function()
+            return Promise.new():reject({ stderr = { 'offline' } })
+          end,
+        })
+        opencode.register_context_provider({
+          name = 'independent',
+          collect = function()
+            return { { text = 'sync' } }
+          end,
+        })
+        items, other = file_query, { { text = 'second' } }
+        local notices, checks, requests = {}, {}, {}
+        local notify = require('luassert.stub')(require('opencode.log'), 'notify', function(msg)
+          notices[#notices + 1] = msg
+        end)
+        config.values.prompt_guard = function(paths)
+          checks[#checks + 1] = paths
+          return true
+        end
+        local submit = observation.submit
+        observation.submit = function(self, req)
+          requests[#requests + 1] = req
+          return submit(self, req)
+        end
+        local sending = messaging.send_message('deadline')
+        file_query:resolve({ { source = file }, { text = 'first' } })
+        sending:wait(3000)
+        collectgarbage('collect')
+        collectgarbage('collect')
+        assert.is_nil(weak[1])
+        assert.equals(1, #shared._coroutines)
+        shared:resolve('still available')
+        assert.equals('still available', reader:wait())
+        late:resolve(true)
+        Promise.delay(1):wait()
+        config.values.prompt_guard = nil
+        notify:revert()
+        for _, registered in ipairs({ name, 'denied lookup', 'independent', 'shared lookup' }) do
+          config.context.providers[registered] = { enabled = false }
+        end
+        assert.same({ { file } }, checks)
+        assert.equals(1, #requests)
+        assert.equals(vim.uri_from_fname(file), requests[1].files[1].server_uri)
+        assert.same(
+          { 'audit', 'later source', 'independent' },
+          vim.tbl_map(function(part)
+            return part.source.file_name
+          end, requests[1].context)
+        )
+        assert.matches('yielding source omitted: timed out', table.concat(notices, '\n'))
+        assert.matches('denied lookup omitted: .*offline', table.concat(notices, '\n'))
+      end
+    )
+
+    it('collects a later send immediately but waits to submit until the first admission', function()
+      local gate, admission, completion = Promise.new(), Promise.new(), Promise.new()
+      local offered = { { source = 'man:a:b', text = 'a```b', comment = 'why?' }, { text = 'plain' } }
+      other = { vim.deepcopy(offered[1]) }
+      items = gate
+      context.restore({
+        mentioned_files = { file },
+        mentioned_subagents = { 'editor' },
+        selections = { { file = { path = file, name = 'Makefile' }, content = 'excerpt', lines = '1-1' } },
+        review_comments = {
+          {
+            id = 1,
+            file = file,
+            session_id = 'provider-session',
+            comment = 'note',
+            code = 'line',
+            side = 'after',
+            start_line = 1,
+            end_line = 1,
+            anchor_side_line = 1,
+            context_before = {},
+            context_after = {},
+          },
+        },
+      })
+      local requests = {}
+      local submit = observation.submit
       observation.submit = function(self, request)
-        requests[#requests + 1] = request.context
-        return #requests == 1 and admission or submit(self, request)
+        requests[#requests + 1] = request
+        return request.text == 'slow' and admission or submit(self, request)
       end
-      local first = messaging.send_message('first')
-      local function shows(status)
-        return vim.wo[win].winbar:find('man:a:b (' .. status .. ')', 1, true) ~= nil
-      end
+      local first = messaging.send_message('slow')
+      items = offered
+      local second = messaging.send_message('fast')
+      assert.equals(2, calls)
+      assert.same({}, requests)
+      gate:resolve(vim.list_extend(vim.deepcopy(items), { vim.deepcopy(items[1]) }))
       assert.is_true(vim.wait(500, function()
-        return requests[1] and shows('send')
+        return #requests == 1
       end))
-      local part = requests[1][1]
-      assert.same({ kind = 'provider', file_name = 'man:a:b' }, part.source)
-      assert.equals('````\na```b\n````\n\nComment:\nwhy?', part.text)
-      assert.truthy(preview('audit').documentation:find(part.text, 1, true))
-      assert.equals('audit', requests[1][2].source.file_name)
-      assert.equals(2, #requests[1])
-      assert.matches('duplicate: audit', preview('later source').documentation)
-      admission:resolve({ kind = 'accepted', input_id = 'confirmed', completion = completion })
-      assert.is_true(vim.wait(500, function()
-        return shows('unchanged')
-      end))
-      assert.matches('unchanged', preview('audit').documentation)
-      messaging.send_message('second'):wait()
-      assert.same({}, requests[2])
+      assert.equals('slow', requests[1].text)
+      local parts = requests[1].context
+      assert.equals(4, #parts)
+      assert.equals('review_comment', parts[1].source.kind)
+      assert.equals('selection', parts[2].source.kind)
+      assert.same({ kind = 'provider', file_name = 'man:a:b' }, parts[3].source)
+      assert.equals('````\na```b\n````\n\nComment:\nwhy?', parts[3].text)
+      assert.equals('audit', parts[4].source.file_name)
+      assert.equals(vim.uri_from_fname(file), requests[1].files[1].server_uri)
+      assert.equals('editor', requests[1].agents[1].name)
+      context.ChatContext.add_file(file)
+      admission:resolve({ kind = 'accepted', completion = completion })
+      second:wait()
+      assert.equals(2, #requests)
+      assert.equals('fast', requests[2].text)
+      assert.same({}, requests[2].context)
+      assert.same({}, requests[2].files)
+      assert.same({}, requests[2].agents)
+      assert.same({ file }, context.get_context().mentioned_files)
+      messaging.send_message('reattached'):wait()
+      assert.equals(vim.uri_from_fname(file), requests[3].files[1].server_uri)
       assert.is_false(first:is_resolved())
       completion:resolve({ kind = 'session_idle' })
       first:wait()
       items[1].comment = 'new'
       assert.equals(1, #message().context)
+    end)
+
+    it(
+      'does not hold another session behind a pending admission and releases its own next send on rejection',
+      function()
+        local gate, b_gate, order = Promise.new(), Promise.new(), {}
+        observation.submit = function(_, request)
+          order[#order + 1] = request.text
+          return request.text == 'A1' and gate
+            or request.text == 'B' and b_gate
+            or Promise.new():resolve({ kind = 'accepted', completion = Promise.new():resolve(true) })
+        end
+        local first = messaging.send_message('A1')
+        local next_a = messaging.send_message('A2')
+        local b = state.session_tabs.create({ id = 'independent-session' })
+        state.session_tabs.activate(b)
+        state.opencode_server:observe(b.active_session).submit = observation.submit
+        local sending_b = messaging.send_message('B')
+        assert.is_true(vim.wait(500, function()
+          return #order == 2
+        end))
+        state.session.set_active({ id = 'rebound-in-same-tab' })
+        state.session.active_observation().submit = observation.submit
+        messaging.send_message('C'):wait(500)
+        assert.same({ 'A1', 'B', 'C' }, order)
+        b_gate:resolve({ kind = 'accepted', completion = Promise.new():resolve(true) })
+        sending_b:wait()
+        gate:reject('connection lost before admission was confirmed')
+        next_a:wait()
+        first:wait()
+        assert.same({ 'A1', 'B', 'C', 'A2' }, order)
+      end
+    )
+
+    it('guards a late alias and its resolved host path while retaining the entry mapping', function()
+      local alias = vim.fn.tempname() .. '.link'
+      assert(vim.uv.fs_symlink(file, alias))
+      local cwd, map = vim.fn.getcwd(), config.server.path_map
+      config.server.path_map = '/entry'
+      local gate = Promise.new()
+      items = gate
+      local guard, uri
+      config.values.prompt_guard = function(paths)
+        guard = paths
+        return true
+      end
+      local submit = observation.submit
+      observation.submit = function(self, req)
+        uri = req.files[1].server_uri
+        return submit(self, req)
+      end
+      local sending = messaging.send_message('mapped')
+      vim.fn.chdir(cwd .. '/lua')
+      config.server.path_map = '/changed'
+      gate:resolve({ { source = alias }, { source = file }, { source = cwd .. '/README.md' } })
+      sending:wait()
+      config.server.path_map = map
+      config.values.prompt_guard = nil
+      vim.fn.chdir(cwd)
+      vim.fn.delete(alias)
+      assert.same({ alias, file, cwd .. '/README.md' }, guard)
+      assert.equals(vim.uri_from_fname('/entry/Makefile'), uri)
     end)
   end)
 
@@ -352,19 +497,27 @@ describe('recipe context providers', function()
   end)
 
   it('isolates a bad provider result from the remaining attachments', function()
+    local notify = require('luassert.stub')(require('opencode.log'), 'notify')
     other = { { source = 'other', text = 'still here' } }
-    for _, bad in ipairs({ {}, { comment = 'orphan' }, { source = 'manual', comment = 'orphan' }, { text = 5 } }) do
+    for _, bad in ipairs({
+      {},
+      { text = '' },
+      { comment = 'orphan' },
+      { source = 'label only' },
+      { source = 'manual', comment = 'orphan' },
+      { text = 5 },
+    }) do
       items = { { text = 'discard this too' }, bad }
-      assert.matches('item 2', preview('audit').documentation)
       local result = message()
+      assert.matches('audit omitted: .*item 2', notify.calls[#notify.calls].vals[1])
       assert.equals(1, #result.context)
       assert.equals('other', result.context[1].source.file_name)
     end
     broken = true
-    assert.matches('recipe failed', preview('audit').documentation)
     assert.equals(1, #message().context)
+    assert.matches('audit omitted: .*recipe failed', notify.calls[#notify.calls].vals[1])
     broken, items = false, { { source = file .. '.missing' } }
-    assert.matches('unavailable', preview('audit').documentation)
     assert.same({}, message().files)
+    notify:revert()
   end)
 end)

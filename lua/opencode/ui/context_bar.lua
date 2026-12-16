@@ -5,65 +5,30 @@ local icons = require('opencode.ui.icons')
 local state = require('opencode.state')
 local prompt_guard_indicator = require('opencode.ui.prompt_guard_indicator')
 local winbar = require('opencode.ui.winbar')
+local providers = require('opencode.context.providers')
 
-local function has_selection(ctx)
-  local selections = ctx.selections
-  return selections and #selections > 0
-end
-
-local function create_winbar_segments(ctx, plan, files)
+local function format_winbar_text(ctx)
   local segments = {}
-
-  local current_file = ctx.current_file
-  local attached_count = 0
-  for _, file in ipairs(files) do
-    if file.explicit and file.attach then
-      attached_count = attached_count + 1
-    end
-    if current_file and file.path == current_file.path and file.covered then
-      current_file = nil
+  local function add(icon, text, highlight)
+    local label = (icons.get(icon) .. text):gsub('%%', '%%%%'):gsub('[%c]', ' ')
+    segments[#segments + 1] = '%#OpencodeContext' .. highlight .. '#' .. label .. '%*'
+  end
+  local function count(key, items, icon, highlight)
+    if items and #items > 0 and context.is_context_enabled(key) then
+      add(icon, '(' .. #items .. ')', highlight)
     end
   end
+
+  local current_file = ctx.current_file
   local current_file_has_review_comment = current_file
     and context.is_context_enabled('review_comments')
     and context.has_review_comment_for_file(current_file.path)
   if context.is_context_enabled('current_file') and current_file and not current_file_has_review_comment then
-    local highlight = 'OpencodeContextCurrentFile'
-    if ctx.current_file and ctx.current_file.sent_at then
-      highlight = 'OpencodeContextCurrentFileNotUpdated'
-    end
-
-    table.insert(segments, {
-      icon = icons.get('attached_file'),
-      text = current_file.name,
-      highlight = highlight,
-    })
+    add('attached_file', current_file.name, current_file.sent_at and 'CurrentFileNotUpdated' or 'CurrentFile')
   end
-
-  local agents = ctx.mentioned_subagents or {}
-  if context.is_context_enabled('agents') and #agents > 0 then
-    table.insert(segments, {
-      icon = icons.get('agent'),
-      text = '(' .. #agents .. ')',
-      highlight = 'OpencodeContextAgent',
-    })
-  end
-
-  if context.is_context_enabled('files') and attached_count > 0 then
-    table.insert(segments, {
-      icon = icons.get('file'),
-      text = '(' .. attached_count .. ')',
-      highlight = 'OpencodeContextFile',
-    })
-  end
-
-  if context.is_context_enabled('selection') and has_selection(ctx) then
-    table.insert(segments, {
-      icon = icons.get('selection'),
-      text = '(' .. #ctx.selections .. ')',
-      highlight = 'OpencodeContextSelection',
-    })
-  end
+  count('agents', ctx.mentioned_subagents, 'agent', 'Agent')
+  count('files', ctx.mentioned_files, 'file', 'File')
+  count('selection', ctx.selections, 'selection', 'Selection')
 
   if context.is_context_enabled('review_comments') and #(ctx.review_comments or {}) > 0 then
     local stale = false
@@ -71,52 +36,13 @@ local function create_winbar_segments(ctx, plan, files)
       local status = comment.resolution and comment.resolution.status
       stale = stale or status == 'modified' or status == 'removed' or status == 'missing_file'
     end
-    table.insert(segments, {
-      icon = icons.get('review_comment'),
-      text = '(' .. #ctx.review_comments .. ')',
-      highlight = stale and 'OpencodeContextWarning' or 'OpencodeContextReviewComment',
-    })
+    add('review_comment', '(' .. #ctx.review_comments .. ')', stale and 'Warning' or 'ReviewComment')
   end
 
-  for _, group in ipairs(plan.groups) do
-    if group.enabled then
-      local labels = {}
-      for _, row in ipairs(group.rows) do
-        labels[#labels + 1] = row.label .. ' (' .. row.description .. ')'
-      end
-      segments[#segments + 1] = {
-        icon = '',
-        text = group.name
-          .. ': '
-          .. (group.error and 'error' or #labels == 0 and 'empty' or table.concat(labels, ', ')),
-        highlight = group.error and 'OpencodeContextWarning' or 'OpencodeContextSelection',
-      }
-    end
+  for _, name in ipairs(providers.names()) do
+    add(providers.is_enabled(name) and 'status_on' or 'status_off', name, 'Selection')
   end
-  return segments
-end
-
-local function format_winbar_text(segments, candidates)
-  local right_align = '%='
-  if #segments == 0 then
-    return right_align
-  end
-
-  local parts = {}
-
-  for i, segment in ipairs(segments) do
-    local segment_text = (segment.icon .. segment.text):gsub('%%', '%%%%'):gsub('[%c]', ' ')
-    local highlight = segment.highlight and ('%#' .. segment.highlight .. '#') or ''
-
-    table.insert(parts, highlight .. segment_text .. '%*')
-
-    if i < #segments then
-      table.insert(parts, ' %#OpencodeContextBar#|%* ')
-    end
-  end
-
-  local left = prompt_guard_indicator.get_formatted(candidates)
-  return left .. right_align .. table.concat(parts, '')
+  return prompt_guard_indicator.get_formatted() .. '%=' .. table.concat(segments, ' %#OpencodeContextBar#|%* ')
 end
 
 function M.setup()
@@ -144,10 +70,7 @@ function M.render(windows)
     if not state.ui.is_window_in_current_tab(win) then
       return
     end
-    local plan, buf = context.ChatContext.preview_providers()
-    local ctx = context.get_context()
-    local files = context.ChatContext.file_candidates(ctx, nil, plan, buf)
-    vim.wo[win].winbar = format_winbar_text(create_winbar_segments(ctx, plan, files), files)
+    vim.wo[win].winbar = format_winbar_text(context.get_context())
     winbar.update_highlights(win, 'OpencodeContextBar')
   end)
 end

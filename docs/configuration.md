@@ -373,35 +373,15 @@ require('opencode').setup({
     enabled = true,
     providers = {
       cursor_data = { enabled = false, context_lines = 5 },
-      diagnostics = {
-        enabled = true,
-        info = false,
-        warning = true,
-        error = true,
-        only_closest = true, -- Without an explicit range, use the cursor line
-      },
+      diagnostics = { enabled = true, info = false, warning = true, error = true, only_closest = true },
       git_diff = { enabled = false },
     },
-    current_file = {
-      enabled = true,
-      show_full_path = true,
-    },
-    files = {
-      enabled = true,
-      show_full_path = true,
-    },
-    selection = {
-      enabled = true,
-    },
-    review_comments = {
-      enabled = true,
-    },
-    agents = {
-      enabled = true,
-    },
-    buffer = {
-      enabled = false, -- Disable entire buffer context by default, only used in quick chat
-    },
+    current_file = { enabled = true, show_full_path = true },
+    files = { enabled = true, show_full_path = true },
+    selection = { enabled = true },
+    review_comments = { enabled = true },
+    agents = { enabled = true },
+    buffer = { enabled = false },
     -- Clipboard backend for image paste: 'auto' (OS/WSL detection), 'wayland' (wl-paste),
     -- 'x11' (xclip), 'windows' (powershell.exe, slow) or 'macos' (osascript)
     clipboard_image_provider = 'auto',
@@ -613,28 +593,12 @@ Highlight customization is covered in [Hooks and events](extensions.md#highlight
 
 ## Context
 
-Read [Context](context.md) for what gets sent and when. A focused setup might
-disable automatic current-file attachment while keeping selections:
+See [Context](context.md) for attachment rules. Set `context.current_file.enabled = false`
+to keep selections without automatically attaching the current file. `show_full_path`
+controls display only. With `only_closest`, diagnostics use the cursor line unless you specify a range.
 
-```lua
-require('opencode').setup({
-  context = {
-    current_file = { enabled = false },
-    selection = { enabled = true },
-    providers = {
-      diagnostics = { only_closest = false, info = false, warning = true, error = true },
-    },
-  },
-})
-```
-
-Cursor context is off by default; enable it with
-`context.providers.cursor_data = { enabled = true, context_lines = 5 }`.
-The previous `context.cursor_data`, `context.diagnostics`, and `context.git_diff`
-settings are deprecated. Move their options under `context.providers`; when
-both forms set the same option, the new key wins.
-Current and mentioned file display paths are controlled by
-`context.current_file.show_full_path` and `context.files.show_full_path`.
+Move `cursor_data`, `diagnostics` and `git_diff` from `context` to `context.providers`.
+The old keys are deprecated. New values take precedence, e.g. `context.providers.git_diff.enabled = true`.
 
 ## Pickers and completion
 

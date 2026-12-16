@@ -221,8 +221,19 @@ end
 ---@param current OpencodeSessionTabRuntime[]
 ---@param background boolean
 ---@return boolean
+function M.can_restore_draft(tab)
+  if tabs.current() ~= tab or tab.active_session or tab._draft_release then
+    return false
+  end
+  local ctx = require('opencode.context').get_context()
+  return #(ctx.mentioned_files or {}) == 0
+    and #(ctx.selections or {}) == 0
+    and #(ctx.review_comments or {}) == 0
+    and #(ctx.mentioned_subagents or {}) == 0
+end
+
 local function untouched(current, background)
-  return #current == 1 and (background or not current[1].active_session)
+  return #current == 1 and (background or M.can_restore_draft(current[1]))
 end
 
 ---@param entry OpencodeSavedSessionTab
@@ -308,6 +319,7 @@ local restore_snapshot = Promise.async(function(snapshot, current, cwd, backgrou
         before_switch(true)
       end
       selected.input_content = current.input_content
+      tabs.continue_submissions(selected, selected.active_session, connection, current)
       tabs.remove(current)
       tabs.activate(selected)
     end)

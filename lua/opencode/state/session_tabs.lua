@@ -2,8 +2,16 @@ local store = require('opencode.state.store')
 local log = require('opencode.log')
 local renderer_context = require('opencode.ui.renderer.ctx')
 
+---@class OpencodeSubmissionOrder
+---@field [integer] OpencodeContext Captured submissions, in admission order.
+---@field tail? Promise<OpencodeSubmissionTarget?>
+---@field session_id? string
+---@field connection? OpencodeServer
+
 ---@class OpencodeSessionTabRuntime
 ---@field _draft_release? fun() Cancel pending server-session materialization when the tab closes.
+---@field prompt_denied? boolean Result of the last file guard on this tab.
+---@field submission_order? OpencodeSubmissionOrder
 ---@field id string Logical panel-tab identifier
 ---@field group string Owning project/server group
 ---@field active_session OpencodeSession|nil
@@ -657,8 +665,26 @@ function M.create(session)
 end
 
 ---@param runtime OpencodeSessionTabRuntime
+---@param session OpencodeSession?
+---@param connection OpencodeServer
+---@param source? OpencodeSessionTabRuntime Replaced placeholder when restoring a saved tab.
+function M.continue_submissions(runtime, session, connection, source)
+  local order = (source or runtime).submission_order
+  if order then
+    order.session_id, order.connection = session and session.id, connection
+    runtime.submission_order = order
+  end
+end
+
+---@param runtime OpencodeSessionTabRuntime
 ---@param session OpencodeSession|nil
 function M.set_session(runtime, session)
+  if (runtime.active_session and runtime.active_session.id) ~= (session and session.id) then
+    runtime.prompt_denied = nil
+    if runtime.submission_order and runtime.submission_order.session_id ~= (session and session.id) then
+      runtime.submission_order = nil
+    end
+  end
   runtime.active_session = normalize_session(session)
   verify_unique_session_tabs('set_session')
   notify_change()

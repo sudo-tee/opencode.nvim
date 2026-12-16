@@ -361,15 +361,6 @@ M.open_if_closed = Promise.async(function(opts)
   end
 end)
 
----@param candidates? {path:string}[]
-M.is_prompting_allowed = function(candidates)
-  local allowed, err_msg = context.check_prompt_guard(candidates)
-  if not allowed then
-    vim.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
-  end
-  return allowed
-end
-
 M.check_cwd = function()
   local runtime = session_tabs.current()
   if config.ui.restore_tabs_on_startup then
@@ -421,14 +412,16 @@ end
 
 ---@class OpencodeSubmissionTarget
 ---@field tab_id? string
+---@field restored_from? string Placeholder replaced by this open's verified selection.
 ---@field session? OpencodeSession
 ---@field connection? OpencodeServer
 ---@field location OpencodeLocation
 
 ---@param opts? OpenOpts
 ---@param invocation_location? OpencodeLocation
+---@param source? OpencodeSubmissionTarget Binding before this open may change the foreground tab.
 ---@return OpencodeSubmissionTarget?
-local function open(opts, invocation_location)
+local function open(opts, invocation_location, source)
   opts = opts or { focus = 'input', new_session = false }
   open_generation = open_generation + 1
   local request = open_generation
@@ -439,21 +432,16 @@ local function open(opts, invocation_location)
 
   local initial = session_tabs.ensure_current()
   local selected_id, selected_session = initial.id, initial.active_session
+  local restored_from
   session_tabs.set_context(context.get_context())
 
   state.ui.set_opening(true)
 
   local created_windows
+  local load_editor = not ui.is_opencode_focused()
   local function prepare_windows(open_action)
-    if opts.new_session then
-      context.clear_files()
-      context.clear_selections()
-    end
-    if not ui.is_opencode_focused() then
+    if not opts.new_session and load_editor then
       context.load()
-    end
-    if open_action ~= 'reuse_visible' and opts.focus ~= 'output' then
-      M.is_prompting_allowed()
     end
     created_windows = ui.prepare_windows(open_action, opts)
   end
@@ -473,7 +461,8 @@ local function open(opts, invocation_location)
     end
     if restoring then
       local restored = restoring:await()
-      if restored and restored.replaced == selected_id then
+      if not opts.new_session and restored and restored.replaced == selected_id then
+        restored_from = restored.replaced
         selected_id, selected_session = restored.tab_id, restored.session
       end
     end
@@ -512,19 +501,32 @@ local function open(opts, invocation_location)
   end
 
   if
-    opts.new_session
-    and (
-      session_tabs.active_id() ~= selected_id
-      or (state.active_session and state.active_session.id) ~= (selected_session and selected_session.id)
-    )
+    (source and (state.opencode_server ~= server or (source.connection and server ~= source.connection)))
+    or opts.new_session
+      and (session_tabs.active_id() ~= selected_id or (state.active_session and state.active_session.id) ~= (selected_session and selected_session.id) or (source and source.session and not vim.deep_equal(
+        source.location,
+        state.session.submission_target().location
+      )) or (source and vim.fs.normalize(vim.fn.getcwd()) ~= editor_cwd))
   then
     state.ui.set_opening(false)
     return nil
+  end
+  if
+    source
+    and selected_id == initial.id
+    and (initial.active_session and initial.active_session.id) == (selected_session and selected_session.id)
+  then
+    session_tabs.continue_submissions(initial, not opts.new_session and selected_session or nil, server)
   end
   M.check_cwd()
 
   local ok, err = pcall(function()
     if opts.new_session then
+      context.clear_files()
+      context.clear_selections()
+      if load_editor then
+        context.load()
+      end
       state.session.clear_active()
       selected_session = nil
       agent_model.ensure_current_mode():await()
@@ -532,14 +534,21 @@ local function open(opts, invocation_location)
       agent_model.ensure_current_mode():await()
       -- Reopening an intentional draft must not adopt another tab's recent session.
       local preserve_draft = draft_tab_id and session_tabs.active_id() == draft_tab_id
-      if not state.active_session and not opts.draft and not preserve_draft then
+      if
+        not state.active_session
+        and not opts.draft
+        and not preserve_draft
+        and tab_persistence.can_restore_draft(initial)
+      then
         local resumed, recent = pcall(function()
           return last_workspace_session():await()
         end)
         if not resumed then
           log.warn('Failed to resume the most recent session: ' .. tostring(recent))
-        elseif recent and session_tabs.active_id() == selected_id and not state.active_session then
+        elseif recent and session_tabs.active_id() == selected_id and tab_persistence.can_restore_draft(initial) then
+          session_tabs.continue_submissions(initial, recent, server)
           state.session.set_active(recent)
+          restored_from = initial.id
           selected_session = recent
         end
         -- No server session here: the first prompt creates one (messaging.send_message).
@@ -567,10 +576,13 @@ local function open(opts, invocation_location)
   agent_model.sync_from_server()
 
   return {
+    restored_from = restored_from,
     tab_id = selected_id,
     session = selected_session,
     connection = server,
-    location = (selected_session and selected_session.location) or invocation_location or { directory = editor_cwd },
+    location = vim.deepcopy(
+      (selected_session and selected_session.location) or invocation_location or { directory = editor_cwd }
+    ),
   }
 end
 
@@ -729,6 +741,7 @@ local materialize_draft = Promise.async(function(tab_id, entry, draft)
     discard_detached(detached)
     return nil
   end
+  session_tabs.continue_submissions(owner, detached.session, connection)
   if session_tabs.active_id() == tab_id then
     state.session.set_active(detached.session)
   else

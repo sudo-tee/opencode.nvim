@@ -12,10 +12,6 @@ M.unregister_slash_command = slash_registry.unregister
 ---@param provider OpencodeContextProvider
 function M.register_context_provider(provider)
   require('opencode.context.providers').register(provider)
-  M.refresh_context()
-end
-
-function M.refresh_context()
   require('opencode.ui.context_bar').render()
 end
 

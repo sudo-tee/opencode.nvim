@@ -74,7 +74,7 @@ describe('opencode.commands.handlers.workflow', function()
 
     it('sends multiline input and retains auto-hide after requesting a send', function()
       submit({ 'hello', 'world' })
-      assert.stub(send_message).was_called_with('hello\nworld')
+      assert.equals('hello\nworld', send_message.calls[1].vals[1])
       assert.stub(hide).was_called(1)
     end)
 

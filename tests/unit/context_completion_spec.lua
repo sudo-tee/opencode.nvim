@@ -41,11 +41,6 @@ describe('context completion', function()
     }
 
     mock_context = {
-      ChatContext = {
-        preview_providers = function()
-          return { groups = {} }
-        end,
-      },
       is_context_enabled = function()
         return true
       end,

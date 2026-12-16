@@ -175,9 +175,7 @@ M.get_commands = Promise.async(function()
 end)
 
 ---@param command string
----@return OpencodeSlashCommand|nil
----@return string[]|nil
-function M.resolve_input(command, run_skill)
+function M.execute_input(command, run_skill, restore_unsent)
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
 
   local cmd = command:sub(2):match('^%s*(.-)%s*$')
@@ -188,28 +186,31 @@ function M.resolve_input(command, run_skill)
   local args = #parts > 1 and vim.list_slice(parts, 2) or nil
   local name = parts[1]
   local slash_name = key .. name
-  local local_def = builtin_slash_command_definitions[slash_name]
-  if local_def then
-    return to_runtime_slash_command(slash_name, local_def), args
-  end
-  local custom = slash_registry.list()[name]
-  if custom then
-    return custom_command(slash_name, custom), args
+  if builtin_slash_command_definitions[slash_name] or slash_registry.list()[name] then
+    return M.execute_builtin(slash_name, args)
   end
   local state = require('opencode.state')
   local directory = state.current_cwd or vim.fn.getcwd()
-  local invocation = require('opencode.services.messaging').capture_submission()
-  local user_commands = config_file.get_user_commands(directory):await()
-  if user_commands and user_commands[name] then
-    return user_command(name, user_commands[name]), args
-  end
-  local target = invocation.target
-  for _, skill in ipairs(list_skills(target.connection or state.opencode_server, target.location)) do
-    if skill.name == name then
-      return skill_command(skill, invocation, run_skill), args
+  return require('opencode.services.messaging').with_submission(nil, function(invocation)
+    local ok, user_commands = pcall(function()
+      return config_file.get_user_commands(directory):await()
+    end)
+    if not ok then
+      restore_unsent()
+      error(user_commands, 0)
     end
-  end
-  vim.notify('Unknown command: ' .. cmd, vim.log.levels.WARN)
+    if user_commands and user_commands[name] then
+      invocation.release()
+      return user_command(name, user_commands[name]).fn(args)
+    end
+    local target = invocation.target
+    for _, skill in ipairs(list_skills(target.connection or state.opencode_server, target.location)) do
+      if skill.name == name then
+        return Promise.wrap(skill_command(skill, invocation, run_skill).fn(args)):await()
+      end
+    end
+    vim.notify('Unknown command: ' .. cmd, vim.log.levels.WARN)
+  end)
 end
 
 return M

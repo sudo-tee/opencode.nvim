@@ -7,9 +7,14 @@ local M = {}
 
 ---@return integer|nil, integer|nil
 function M.get_current_buf()
-  local curr_buf = state.current_code_buf or vim.api.nvim_get_current_buf()
-  ---@cast curr_buf integer
-  if util.is_buf_a_file(curr_buf) then
+  ---@type number?
+  local curr_buf = vim.api.nvim_get_current_buf()
+  local windows = state.windows
+  if windows and (curr_buf == windows.input_buf or curr_buf == windows.output_buf) then
+    curr_buf = state.current_code_buf
+  end
+  ---@cast curr_buf integer?
+  if curr_buf and util.is_buf_a_file(curr_buf) then
     local win = vim.api.nvim_get_current_win()
     if vim.api.nvim_win_get_buf(win) == curr_buf then
       return curr_buf, win
@@ -100,15 +105,7 @@ function M.get_current_file(buf, context_config)
   if not M.is_context_enabled('current_file', context_config) then
     return nil
   end
-  local file = vim.api.nvim_buf_get_name(buf)
-  if not file or file == '' or vim.fn.filereadable(file) ~= 1 then
-    return nil
-  end
-  return {
-    path = file,
-    name = vim.fn.fnamemodify(file, ':t'),
-    extension = vim.fn.fnamemodify(file, ':e'),
-  }
+  return M.get_current_file_for_selection(buf)
 end
 
 ---@param buf integer
@@ -206,17 +203,13 @@ function M.get_current_selection(context_config, range)
 end
 
 ---@param directory string
----@return string?
+---@return Promise<vim.SystemCompleted>
 function M.staged_diff(directory)
-  -- Optional context must not prevent sending from non-repositories or after Git failures.
-  local ok, output = pcall(function()
-    local command = { 'git', 'diff', '--cached', '--minimal', '--no-ext-diff', '--no-textconv' }
-    return Promise.system(command, { cwd = directory }):await()
-  end)
-  if not ok or output.stdout == '' then
-    return nil
-  end
-  return output.stdout
+  return Promise.system({ 'git', 'diff', '--cached', '--minimal', '--no-ext-diff', '--no-textconv' }, {
+    cwd = directory,
+    clear_env = true,
+    env = { PATH = vim.env.PATH },
+  })
 end
 
 ---@param file table

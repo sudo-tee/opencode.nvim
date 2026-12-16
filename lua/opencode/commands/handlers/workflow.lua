@@ -53,17 +53,36 @@ end
 ---@param prompt? string
 M.actions.run_skill = Promise.async(function(skill, prompt, invocation)
   local messaging = require('opencode.services.messaging')
-  invocation = invocation or messaging.capture_submission()
+  if not invocation then
+    return messaging
+      .with_submission(nil, function(input)
+        return M.actions.run_skill(skill, prompt, input):await()
+      end)
+      :await()
+  end
   local target = invocation.target
   local opened
-  if not target.tab_id and not target.session then
-    opened = session_runtime.open_target({ new_session = false, focus = 'output' }, target.location):await()
+  if invocation.before then
+    invocation.before:await()
+  end
+  if target.connection and target.connection ~= state.opencode_server then
+    return false
+  end
+  if
+    not target.session
+    and target.tab_id == state.active_session_tab
+    and not state.active_session
+    and not state.ui.is_visible()
+  then
+    opened = session_runtime.open_target({ new_session = false, focus = 'output' }, target.location, target):await()
     if not opened then
       return false
     end
     if type(skill) == 'table' then
       skill = skill.name
     end
+  elseif not target.session and not target.tab_id then
+    return false
   elseif
     target.tab_id == state.active_session_tab
     and (target.session and target.session.id) == (state.active_session and state.active_session.id)
@@ -333,13 +352,7 @@ M.actions.submit_input_prompt = Promise.async(function()
   if not input_content or input_content == '' then
     return
   end
-  ---@cast restore_unsent fun()
-  local function on_result(result)
-    if result == false then
-      restore_unsent()
-    end
-    return result
-  end
+  ---@cast restore_unsent fun(bound_id?:string)
 
   if input_content:match('^!') then
     execute_shell_command(input_content:sub(2))
@@ -348,25 +361,17 @@ M.actions.submit_input_prompt = Promise.async(function()
 
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
   if input_content:match('^' .. key) then
-    local resolved, command, args = pcall(
-      require('opencode.commands.slash').resolve_input,
-      input_content,
-      function(skill, prompt, invocation)
-        return M.actions.run_skill(skill, prompt, invocation):and_then(on_result)
-      end
-    )
-    if not resolved then
-      -- Resolution failed before any command could submit the input.
-      restore_unsent()
-      error(command, 0)
-    end
-    if command then
-      return command.fn(args)
-    end
-    return
+    return require('opencode.commands.slash').execute_input(input_content, function(skill, prompt, invocation)
+      return M.actions.run_skill(skill, prompt, invocation):and_then(function(result)
+        if result == false then
+          restore_unsent(invocation.bound and invocation.bound.session.id)
+        end
+        return result
+      end)
+    end, restore_unsent)
   end
 
-  require('opencode.services.messaging').send_message(input_content):and_then(on_result):catch(function(err)
+  require('opencode.services.messaging').send_message(input_content, nil, restore_unsent):catch(function(err)
     require('opencode.log').notify('Error sending message: ' .. vim.inspect(err), vim.log.levels.ERROR)
   end)
   if config.ui.input.auto_hide and not input_window.is_hidden() then

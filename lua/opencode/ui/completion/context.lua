@@ -210,15 +210,9 @@ local context_source = {
     local ctx = context.get_context()
 
     local items = { add_current_file_item(ctx) }
-    for _, group in ipairs(context.ChatContext.preview_providers().groups) do
-      local details = {}
-      for _, row in ipairs(group.rows) do
-        details[#details + 1] = row.label .. ' (' .. row.description .. ')' .. (row.body and '\n' .. row.body or '')
-      end
-      local summary = group.error
-        or (#details > 0 and table.concat(details, '\n\n'))
-        or (group.enabled and 'No items' or 'Disabled')
-      items[#items + 1] = create_context_item(group.name, 'providers:' .. group.name, group.enabled, summary)
+    for _, name in ipairs(providers.names()) do
+      local enabled = providers.is_enabled(name)
+      items[#items + 1] = create_context_item(name, 'providers:' .. name, enabled, enabled and 'Enabled' or 'Disabled')
     end
     vim.list_extend(items, add_selection_items(ctx))
     vim.list_extend(items, add_review_comment_items(ctx))

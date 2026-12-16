@@ -111,13 +111,10 @@ end
 --- Apply path mapping transformation if configured
 --- @param path string The path to transform
 --- @return string transformed_path The transformed path (or original if no mapping)
-function M.apply_path_map(path)
+local function map_path(path, path_map, host_cwd)
   if not path then
     return path
   end
-
-  local config = require('opencode.config')
-  local path_map = config.server.path_map
 
   if type(path_map) == 'function' then
     local ok, result = pcall(path_map, path)
@@ -126,7 +123,6 @@ function M.apply_path_map(path)
     end
     return path
   elseif type(path_map) == 'string' then
-    local host_cwd = vim.fn.getcwd()
     if vim.startswith(path, host_cwd) then
       local relative_path = path:sub(#host_cwd + 1)
       if relative_path == '' then
@@ -137,6 +133,17 @@ function M.apply_path_map(path)
   end
 
   return path
+end
+
+function M.capture_path_map(cwd)
+  local map = require('opencode.config').server.path_map
+  return function(path)
+    return map_path(path, map, cwd)
+  end
+end
+
+function M.apply_path_map(path)
+  return map_path(path, require('opencode.config').server.path_map, vim.fn.getcwd())
 end
 
 function M.apply_reverse_path_map(path)

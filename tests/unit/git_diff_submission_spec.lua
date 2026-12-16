@@ -3,7 +3,6 @@ local stub = require('luassert.stub')
 local Promise = require('opencode.promise')
 local state = require('opencode.state')
 local runtime = require('opencode.services.session_runtime')
-local messaging = require('opencode.services.messaging')
 local commands = require('opencode.commands.handlers.workflow').command_defs
 
 describe('git_diff command destinations', function()
@@ -32,9 +31,17 @@ describe('git_diff command destinations', function()
     runtime.check_cwd()
     require('opencode.context.derived_recipe').setup(require('opencode'))
     -- Panel opening is the only destination transition; the command captures context before it.
-    open = stub(runtime, 'open_target', function(opts)
-      tabs.activate(opts.new_session and b or a)
-      return Promise.new():resolve(state.session.submission_target())
+    open = stub(runtime, 'open_target', function(opts, location)
+      if opts.new_session then
+        tabs.remove(b)
+        state.session.clear_active()
+        connection.operations.create_session = function()
+          return Promise.new():resolve(b.active_session)
+        end
+      end
+      local target = state.session.submission_target(opts.new_session)
+      target.location = location
+      return Promise.new():resolve(target)
     end)
   end)
 
@@ -48,18 +55,9 @@ describe('git_diff command destinations', function()
     vim.fn.delete(root, 'rf')
   end)
 
-  it('submits the prewarmed bound index for run and editor index for run_new', function()
-    local opts = require('opencode.util').parse_run_args({ 'inspect', '#git_diff' })
-    assert.is_true(vim.wait(3000, function()
-      for _, new in ipairs({ false, true }) do
-        opts.new_session = new
-        if #messaging.capture_submission(opts).editor.providers.parts ~= 1 then
-          return false
-        end
-      end
-      return true
-    end))
+  it('submits the bound index for run and editor index for run_new without prewarming', function()
     local received = {}
+    local sessions = { a.active_session, b.active_session }
     for _, tab in ipairs({ a, b }) do
       local observation = connection:observe(tab.active_session)
       local submit = observation.submit
@@ -70,9 +68,13 @@ describe('git_diff command destinations', function()
     end
     commands.run.execute({ 'inspect', '#git_diff' }):wait()
     commands.run_new.execute({ 'inspect', '#git_diff' }):wait()
-    for _, tab in ipairs({ a, b }) do
-      local session = tab.active_session
-      local staged = vim.system({ 'git', 'diff', '--cached', '--minimal' }, { cwd = session.location.directory }):wait()
+    for _, session in ipairs(sessions) do
+      local staged = vim
+        .system(
+          { 'git', 'diff', '--cached', '--minimal' },
+          { cwd = session.location.directory, clear_env = true, env = { PATH = vim.env.PATH } }
+        )
+        :wait()
       assert.equals(0, staged.code)
       assert.matches('+staged in ' .. session.id, staged.stdout, 1, true)
       assert.same(

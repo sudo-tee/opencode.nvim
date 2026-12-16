@@ -5,15 +5,11 @@ local Promise = require('opencode.promise')
 local state = require('opencode.state')
 
 describe('Derived context recipe', function()
-  local collect, redraws = {}, 0
+  local collect = {}
   local queries, system, cwd, buf, win, other, previous_buf, previous_target
-  local group = 'OpencodeDerivedContext'
   recipe.setup({
     register_context_provider = function(p)
       collect[p.name] = p.collect
-    end,
-    refresh_context = function()
-      redraws = redraws + 1
     end,
   })
 
@@ -36,8 +32,6 @@ describe('Derived context recipe', function()
       queries[#queries + 1] = { cwd = opts.cwd, pending = pending }
       return pending
     end)
-    vim.api.nvim_exec_autocmds('FocusGained', { group = group })
-    redraws = 0
   end)
 
   after_each(function()
@@ -93,26 +87,6 @@ describe('Derived context recipe', function()
     assert.same({}, collect.diagnostics({ buf = buf, win = win }, opts))
   end)
 
-  it('refreshes only for diagnostics on the editor target', function()
-    local background_buf = vim.api.nvim_create_buf(false, true)
-    local ns = vim.api.nvim_create_namespace('derived-redraw-target')
-    local diagnostic = { lnum = 0, col = 0, message = 'check redraw target' }
-    local previous_code_buf = state.current_code_buf
-    state.ui.set_current_code_buf(nil)
-    vim.diagnostic.set(ns, buf, { diagnostic })
-    local unbound_redraws = redraws
-    state.ui.set_current_code_buf(buf)
-    vim.diagnostic.set(ns, background_buf, { diagnostic })
-    local background_redraws = redraws
-    vim.diagnostic.reset(ns, buf)
-    local target_redraws = redraws
-    state.ui.set_current_code_buf(previous_code_buf)
-    vim.api.nvim_buf_delete(background_buf, { force = true })
-    assert.equals(0, unbound_redraws)
-    assert.equals(0, background_redraws)
-    assert.equals(1, target_redraws)
-  end)
-
   it('keeps quick chat inline and applies the tab diagnostic switch to its own filter', function()
     vim.diagnostic.set(vim.api.nvim_create_namespace('quick-inline'), buf, {
       { lnum = 3, col = 0, message = 'inline info', severity = vim.diagnostic.severity.INFO },
@@ -139,87 +113,26 @@ describe('Derived context recipe', function()
     assert.matches('[CURRENT LINE]:\n```lua\nfourth\n```', visible.text, 1, true)
     assert.matches('[USER PROMPT]: question', visible.text, 1, true)
     assert.same({ { type = 'text', text = visible.text } }, visible.parts)
-    assert.equals(1, #queries)
+    assert.equals(0, #queries)
   end)
 
-  it('publishes only the latest staged diff for the requested directory; collection starts no work', function()
+  it('reads the requested directory only when collecting and does not reuse the previous index', function()
     local dir = vim.fn.fnamemodify(cwd, ':h')
     state.context.set_current_cwd(nil)
-    assert.same({}, collect.git_diff({ cwd = cwd }))
     vim.fn.chdir(dir)
-    vim.api.nvim_exec_autocmds('FocusGained', { group = group })
+    vim.api.nvim_exec_autocmds('FocusGained', {})
+    vim.api.nvim_exec_autocmds('ShellCmdPost', {})
+    assert.equals(0, #queries)
+    local first, second = collect.git_diff({ cwd = cwd }), collect.git_diff({ cwd = cwd })
     assert.same(
-      { cwd, dir, dir },
-      vim.tbl_map(function(q)
-        return q.cwd
+      { cwd, cwd },
+      vim.tbl_map(function(query)
+        return query.cwd
       end, queries)
     )
-    queries[3].pending:resolve({ stdout = 'latest' })
-    queries[2].pending:resolve({ stdout = 'superseded' })
-    queries[1].pending:resolve({ stdout = 'other directory' })
-    -- Run the scheduled completions, including both obsolete queries, before inspecting the visible result.
-    local drained = false
-    vim.schedule(function()
-      drained = true
-    end)
-    assert.is_true(vim.wait(1000, function()
-      return drained
-    end))
-    assert.equals(1, redraws)
-    assert.same({}, collect.git_diff({ cwd = cwd }))
-    for _ = 1, 2 do
-      assert.same({ { text = 'latest' } }, collect.git_diff({ cwd = dir }))
-    end
-    assert.equals(3, #queries)
-    vim.api.nvim_exec_autocmds('ShellCmdPost', { group = group })
-    assert.same({}, collect.git_diff({ cwd = dir }))
-    assert.equals(2, redraws)
-  end)
-
-  it('follows a pinned chat target and switches targets without changing editor cwd', function()
-    local tabs = state.session_tabs
-    local session_runtime = require('opencode.services.session_runtime')
-    local editor = vim.fn.fnamemodify(cwd, ':h')
-    local target_a, target_c = cwd, cwd .. '/tests'
-    local a = tabs.create({ id = 'recipe-pinned-a', location = { directory = target_a } })
-    a.bound_directory, a.current_cwd, a.session_locked = target_a, target_a, true
-    tabs.activate(a)
-    vim.fn.chdir(editor)
-    session_runtime.check_cwd()
-    assert.equals(target_a, state.current_cwd)
-    vim.api.nvim_exec_autocmds('ShellCmdPost', { group = group })
-    for _, q in ipairs(queries) do
-      if q.cwd == target_a then
-        q.pending:resolve({ stdout = 'A staged' })
-      end
-      if q.cwd == editor then
-        q.pending:resolve({ stdout = 'editor staged' })
-      end
-    end
-    assert.is_true(vim.wait(1000, function()
-      return #collect.git_diff({ cwd = target_a }) > 0 and #collect.git_diff({ cwd = editor }) > 0
-    end))
-    assert.same({ { text = 'A staged' } }, collect.git_diff({ cwd = target_a }))
-    assert.same({ { text = 'editor staged' } }, collect.git_diff({ cwd = editor }))
-
-    local c = tabs.create({ id = 'recipe-pinned-c', location = { directory = target_c } })
-    -- Do not wake the recipe via current_cwd: the new session's location wins over the tab cwd.
-    c.current_cwd = target_a
-    tabs.activate(c)
-    assert.equals(editor, vim.fn.getcwd())
-    assert.equals(target_a, state.current_cwd)
-    assert.same({}, collect.git_diff({ cwd = target_c }))
-    assert.is_true(vim.wait(1000, function()
-      return queries[#queries].cwd == target_c
-    end))
-    queries[#queries].pending:resolve({ stdout = 'C staged' })
-    assert.is_true(vim.wait(1000, function()
-      return #collect.git_diff({ cwd = target_c }) > 0
-    end))
-    assert.same({ { text = 'C staged' } }, collect.git_diff({ cwd = target_c }))
-    assert.same({}, collect.git_diff({ cwd = target_a }))
-    assert.same({ { text = 'editor staged' } }, collect.git_diff({ cwd = editor }))
-    tabs.remove(c)
-    tabs.remove(a)
+    queries[2].pending:resolve({ stdout = 'new index' })
+    queries[1].pending:resolve({ stdout = '' })
+    assert.same({ { text = 'new index' } }, second:wait())
+    assert.same({}, first:wait())
   end)
 end)

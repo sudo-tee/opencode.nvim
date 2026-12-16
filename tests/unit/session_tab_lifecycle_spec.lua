@@ -103,9 +103,9 @@ describe('session tab lifecycle', function()
     local send_one = messaging.send_message('one')
     local send_two = messaging.send_message('two')
     assert.is_true(vim.wait(5000, function()
-      return #requests == 2
+      return #requests == 1
     end))
-    assert.equals(2, #requests)
+    assert.is_false(send_two:is_resolved())
     local second = tabs.create({ id = 'second' })
     tabs.activate(second)
 
@@ -115,7 +115,7 @@ describe('session tab lifecycle', function()
       completion = Promise.new():resolve({ kind = 'session_idle', outcome = 'succeeded', idle_at = 1 }),
     })
     assert.is_true(vim.wait(5000, function()
-      return first.user_message_count.first == 1
+      return #requests == 2 and first.user_message_count.first == 1
     end))
     requests[2]:resolve({
       kind = 'accepted',

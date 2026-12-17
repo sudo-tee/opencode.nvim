@@ -582,8 +582,41 @@ function M.update_model_state(tab_id, update)
   end
 end
 
+---@type table<string, OpencodeSubmissionOrder>
+local untabbed = {}
+
+local function queue_key(target)
+  return target.session and target.session.id or target.location.directory
+end
+
+---@param target OpencodeSubmissionTarget
+---@param session_id? string
+---@return OpencodeSubmissionOrder
+function M.submission_order(target, session_id)
+  local tab = target.tab_id and runtimes[target.tab_id]
+  local key = not tab and queue_key(target)
+  local order = tab and tab.submission_order or (key and untabbed[key])
+  if not order or (order.connection and order.connection ~= target.connection) then
+    order = { session_id = session_id, connection = target.connection }
+    if tab then
+      tab.submission_order = order
+    else
+      untabbed[key] = order
+    end
+  end
+  return order
+end
+
+function M.release_order(target, order)
+  local key = not target.tab_id and queue_key(target)
+  if key and #order == 0 and untabbed[key] == order then
+    untabbed[key] = nil
+  end
+end
+
+---@param invocation? OpencodeSubmissionTarget
 ---@return OpencodeSessionTabRuntime
-function M.ensure_current()
+function M.ensure_current(invocation)
   local id = store.get('active_session_tab')
   if id and runtimes[id] then
     capture_runtime(id)
@@ -600,6 +633,11 @@ function M.ensure_current()
 
   id = new_id()
   local runtime = runtime_from_current(id, false)
+  if invocation and not invocation.tab_id then
+    -- Move rather than share: closing this tab must free the directory for another draft.
+    local key = queue_key(invocation)
+    runtime.submission_order, untabbed[key] = untabbed[key], nil
+  end
   runtimes[id] = runtime
   renderer_context.select(runtime.renderer_context)
   store.set('active_session_tab', id)
@@ -714,6 +752,7 @@ end
 
 ---Reset the in-memory tab registry. Intended for teardown and tests.
 function M.reset()
+  untabbed = {}
   for _, runtime in pairs(runtimes) do
     runtime.renderer_context:close()
   end

@@ -434,7 +434,7 @@ local function open(opts, invocation, source)
   local tabs_initialized = not config.ui.restore_tabs_on_startup or tab_persistence.is_initialized()
   local draft_tab_id = tabs_initialized and existing_tab and not state.active_session and existing_tab.id
 
-  local initial = session_tabs.ensure_current()
+  local initial = session_tabs.ensure_current(invocation)
   local selected_id, selected_session = initial.id, initial.active_session
   local restored_from
   session_tabs.set_context(context.get_context())

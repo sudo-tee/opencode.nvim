@@ -23,7 +23,7 @@ local function message(opts)
       return turn
     end)
     :wait()
-  return context.ChatContext.assemble_message('hello', input.editor, state.last_sent_context, input.context), input
+  return context.ChatContext.assemble_message('hello', input.editor, input.context), input
 end
 
 describe('recipe context providers', function()

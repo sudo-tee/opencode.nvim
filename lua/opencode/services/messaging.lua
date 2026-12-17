@@ -10,8 +10,6 @@ local session_tabs = require('opencode.state.session_tabs')
 local optimistic = require('opencode.state.optimistic')
 
 local M = {}
----@type table<string, OpencodeSubmissionOrder>
-local untabbed_turns = {}
 
 local function not_sent()
   log.notify('Input not sent: the submission target changed.', vim.log.levels.WARN)
@@ -38,9 +36,9 @@ end
 
 ---@param lease OpencodeSessionLease
 ---@param prompt string
-local function prepare_message(lease, target, input, prompt)
-  local observation, opts = lease.observation, input.opts
-  local params = context.ChatContext.assemble_message(prompt, input.editor, input.previous, input.context)
+local function prepare_message(lease, input, prompt)
+  local observation, opts, target = lease.observation, input.opts, input.bound
+  local params = context.ChatContext.assemble_message(prompt, input.editor, input.context)
   ---@type OpencodeMessageSelection
   local selected = vim.tbl_extend('force', {}, lease.selection or input.selected)
   local selected_model =
@@ -64,43 +62,46 @@ local function id(session)
   return session and session.id
 end
 
-local function owns_session(tab_id, session_id)
-  local owner = tab_id and session_tabs.get(tab_id) or (not tab_id and state)
-  return owner and id(owner.active_session) == session_id
-end
-
-local function bound_view(lease, target, location_required)
-  local view = lease.observation:read()
-  local fact = view.session
-  return state.opencode_server == lease.connection
-    and lease.connection:is_ready()
-    and owns_session(target.tab_id, lease.session.id)
-    and fact
-    and fact.id == lease.session.id
-    and ((fact.location and fact.location.directory == target.server_directory) or (not fact.location and not location_required))
-    and view
-end
-
-local function can_submit(lease, target, location_required)
-  local view = bound_view(lease, target, location_required)
-  return view and view.sync.session.state == 'current' and not (view.session.parentID and config.child_readonly)
+local function in_foreground(target)
+  return (not target.tab_id or target.tab_id == state.active_session_tab)
+    and id(state.active_session) == id(target.session)
 end
 
 local function owns_target(target)
-  return (not target.connection or target.connection == state.opencode_server)
-    and owns_session(target.tab_id, id(target.session))
+  if target.connection and target.connection ~= state.opencode_server then
+    return false
+  end
+  local owner = not target.tab_id and state or session_tabs.get(target.tab_id)
+  return owner and id(owner.active_session) == id(target.session)
 end
 
-local function submit_message(lease, target, input, prompt)
-  local observation, tab_id, session_id = lease.observation, target.tab_id, lease.session.id
+local function bound_view(lease, input)
+  local target = input.bound
+  local view = lease.observation:read()
+  local fact = view.session
+  if not owns_target(target) or not target.connection:is_ready() or not fact or fact.id ~= target.session.id then
+    return nil
+  end
+  local location = fact.location
+  return ((location and location.directory == target.server_directory) or (not location and not input.require_location))
+    and view
+end
+
+local function can_submit(lease, input)
+  local view = bound_view(lease, input)
+  return view and view.sync.session.state == 'current' and not (view.session.parentID and config.child_readonly)
+end
+
+local function submit_message(lease, input, prompt)
+  local observation, tab_id, session_id = lease.observation, input.bound.tab_id, lease.session.id
   local pending = optimistic.begin(observation, prompt)
-  local prepared, params, selected_model, model_update = pcall(prepare_message, lease, target, input, prompt)
+  local prepared, params, selected_model, model_update = pcall(prepare_message, lease, input, prompt)
   if not prepared then
     optimistic.finish(observation, pending, 'failed')
     error(params, 0)
   end
   session_runtime.update_sent_message_count(tab_id, session_id, 1):await()
-  if not can_submit(lease, target, input.require_location) then
+  if not can_submit(lease, input) then
     session_runtime.update_sent_message_count(tab_id, session_id, -1):await()
     optimistic.finish(observation, pending, 'failed')
     return not_sent()
@@ -124,7 +125,7 @@ local function submit_message(lease, target, input, prompt)
       error('Invalid prompt result from opencode: ' .. vim.inspect(response))
     end
     admitted = true
-    if state.opencode_server == lease.connection and owns_session(tab_id, session_id) then
+    if owns_target(input.bound) then
       if tab_id then
         session_tabs.set_last_sent_context(tab_id, input.context)
       else
@@ -179,6 +180,7 @@ end
 ---@param opts? SendMessageOpts
 local function capture_submission(opts)
   local send_opts = vim.deepcopy(opts or {})
+  -- Only run_new must validate a different session before replacing it with a draft.
   local source = state.session.submission_target()
   local target = send_opts.new_session and state.session.submission_target(true) or source
   ---@type OpencodeContextConfig
@@ -204,17 +206,7 @@ end
 ---Collections may overlap. Only an earlier submission to this target delays a decision.
 local with_turn = Promise.async(function(input, action)
   local target = input.target
-  local tab = target.tab_id and session_tabs.get(target.tab_id)
-  local key = id(target.session) or target.location.directory
-  local order = tab and tab.submission_order or (not tab and untabbed_turns[key])
-  if not order or (order.connection and order.connection ~= target.connection) then
-    order = { session_id = id(input.source.session), connection = target.connection }
-    if tab then
-      tab.submission_order = order
-    else
-      untabbed_turns[key] = order
-    end
-  end
+  local order = session_tabs.submission_order(target, id(input.source.session))
   local last, done = order[#order], Promise.new()
   local before = last and last.done
   input.order, input.before = order, before
@@ -226,9 +218,7 @@ local with_turn = Promise.async(function(input, action)
     local previous = before and before:await()
     table.remove(order, 1)
     done:resolve(input.bound or previous)
-    if #order == 0 and not tab and untabbed_turns[key] == order then
-      untabbed_turns[key] = nil
-    end
+    session_tabs.release_order(target, order)
   end
   input.release = release
   local ok, result = pcall(function()
@@ -260,26 +250,21 @@ end
 local function ordered_target(input)
   local captured = input.source
   local earlier = input.before and input.before:await()
-  if
-    not captured.session
-    and earlier
-    and (not captured.connection or captured.connection == earlier.connection)
-    and (captured.tab_id == earlier.tab_id or captured.tab_id == earlier.restored_from)
-  then
-    input.bound = earlier
-    if earlier.restored_from and earlier.restored_from == captured.tab_id then
-      return vim.tbl_extend('force', earlier, { mapping = captured.mapping })
-    end
-    if not vim.deep_equal(captured.location, earlier.location) then
-      return nil
-    end
-    return vim.tbl_extend(
-      'force',
-      captured,
-      { tab_id = earlier.tab_id, session = earlier.session, connection = earlier.connection }
-    )
+  if captured.session or not earlier or (captured.connection and captured.connection ~= earlier.connection) then
+    return captured
   end
-  return captured
+  local restored = earlier.restored_from and earlier.restored_from == captured.tab_id
+  if earlier.tab_id ~= captured.tab_id and not restored then
+    return captured
+  end
+  input.bound = earlier
+  if restored then
+    return vim.tbl_extend('force', earlier, { mapping = captured.mapping })
+  end
+  if not vim.deep_equal(captured.location, earlier.location) then
+    return nil
+  end
+  return vim.tbl_extend('force', captured, { session = earlier.session, connection = earlier.connection })
 end
 
 ---Known commands do not collect attachments, but share the prompt's turn and draft binding.
@@ -419,19 +404,21 @@ local function run_submission(input, prompt, skill, skill_panel)
   if session then
     input.bound = target
   end
-  input.previous = session and (owner or state).last_sent_context
   local function available()
     if not tab_id or tab_id == session_tabs.active_id() then
       return context.get_context()
     end
     return owner.context_data
   end
-  input.editor, input.capture =
-    input.capture(input.previous, input.before and not input.opts.new_session and available), nil
+  input.editor = input.capture(
+    session and (owner or state).last_sent_context,
+    input.before and not input.opts.new_session and available
+  )
+  input.capture = nil
   if not owns_target(target) then
     return not_sent()
   end
-  if activate_only and ((tab_id and tab_id ~= state.active_session_tab) or not owns_session(nil, id(session))) then
+  if activate_only and not in_foreground(target) then
     return false
   end
   local allowed, reason = context.check_prompt_guard(input.editor.files)
@@ -458,7 +445,7 @@ local function run_submission(input, prompt, skill, skill_panel)
     end
 
     input.require_location = cross_directory or session_fact.location ~= nil
-    if not can_submit(lease, input.bound, input.require_location) then
+    if not can_submit(lease, input) then
       return not_sent()
     end
 
@@ -467,7 +454,7 @@ local function run_submission(input, prompt, skill, skill_panel)
       if state.session.active_observation() ~= observation then
         error('Active session changed while loading skill')
       end
-      if not can_submit(lease, input.bound, input.require_location) then
+      if not can_submit(lease, input) then
         return not_sent()
       end
       return observation:activate_skill(record.id):await()
@@ -475,7 +462,7 @@ local function run_submission(input, prompt, skill, skill_panel)
 
     local send_opts = input.opts
     observation:validate_message_options(send_opts, config.default_system_prompt)
-    if session and (not tab_id or session_tabs.active_id() == tab_id) and owns_session(nil, session.id) then
+    if session and in_foreground(target) then
       if not skill and next(send_opts.context) then
         state.context.set_current_context_config(
           vim.tbl_deep_extend('force', {}, state.current_context_config or {}, send_opts.context)
@@ -494,7 +481,7 @@ local function run_submission(input, prompt, skill, skill_panel)
         prompt = record.content .. (prompt ~= '' and '\n\n' .. prompt or '')
       end
     end
-    return submit_message(lease, input.bound, input, prompt)
+    return submit_message(lease, input, prompt)
   end)
 end
 
@@ -536,7 +523,7 @@ M.send_user_command = Promise.async(
     end
     local target = invocation.target
     return with_session(invocation, target, function(lease)
-      if not bound_view(lease, target) then
+      if not bound_view(lease, invocation) then
         return not_sent()
       end
       local connection, session_id = lease.connection, lease.session.id
@@ -551,7 +538,7 @@ M.send_user_command = Promise.async(
       local finish = optimistic.begin_request(lease.observation)
       local ok, result = pcall(function()
         return send(connection, session_id, target.location, input, function()
-          if not bound_view(lease, target) then
+          if not bound_view(lease, invocation) then
             return not_sent()
           end
           invocation.release()

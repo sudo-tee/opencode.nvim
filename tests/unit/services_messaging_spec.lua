@@ -974,10 +974,12 @@ describe('opencode.services.messaging', function()
       session_tabs.reset()
     end)
 
-    for _, start in ipairs({ 'new session', 'first connection' }) do
+    for _, start in ipairs({ 'new session', 'first connection', 'last tab closed' }) do
       it('keeps later input behind collection and admission across ' .. start, function()
-        local new = start == 'new session'
-        if new then
+        local new = start ~= 'first connection'
+        if start == 'last tab closed' then
+          session_tabs.remove(tab)
+        elseif new then
           state.session.set_active({ id = 'before-new' })
         else
           state.jobs.set_server(nil)

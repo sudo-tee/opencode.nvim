@@ -627,7 +627,9 @@ function M.capture_message(context_data, context_config, range, target)
     captured.buffer = capture_buffer(buf)
   end
   return function(previous, available)
-    captured.providers = providers.plan(collect(), previous and previous.automatic_context)
+    local sent = previous and previous.automatic_context
+    captured.providers = providers.plan(collect(), sent)
+    captured.previous_buffer_hash = sent and sent.buffer
     if available then
       filter_attachments(context_data, available() or {}, true)
     end
@@ -647,7 +649,7 @@ function M.capture_message(context_data, context_config, range, target)
   end
 end
 
-function M.assemble_message(prompt, captured, previous_context, submission_context)
+function M.assemble_message(prompt, captured, submission_context)
   local request = { text = prompt, context = {}, files = {}, agents = {} }
   local covered_paths = {}
   local connection, session_id = captured.connection, captured.session_id
@@ -726,20 +728,16 @@ function M.assemble_message(prompt, captured, previous_context, submission_conte
     attach_mention(agent, prompt)
     request.agents[#request.agents + 1] = agent
   end
-  local fingerprints = captured.providers.fingerprints
   if captured.buffer then
-    fingerprints.buffer = vim.fn.sha256(captured.buffer.text)
-    if
-      not previous_context
-      or not previous_context.automatic_context
-      or previous_context.automatic_context.buffer ~= fingerprints.buffer
-    then
+    local hash = vim.fn.sha256(captured.buffer.text)
+    captured.providers.fingerprints.buffer = hash
+    if hash ~= captured.previous_buffer_hash then
       request.context[#request.context + 1] = captured.buffer
     end
   end
   vim.list_extend(request.context, captured.providers.parts)
   if submission_context then
-    submission_context.automatic_context = fingerprints
+    submission_context.automatic_context = captured.providers.fingerprints
     if
       submission_context.current_file
       and captured.providers.covered[vim.fn.resolve(submission_context.current_file.path)]

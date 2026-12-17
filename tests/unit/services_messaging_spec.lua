@@ -2010,27 +2010,37 @@ describe('opencode.services.messaging', function()
     assert.same({ '/tmp/denied.lua' }, remaining)
   end)
 
-  it('keeps attachments added for the next prompt when the admission is lost', function()
+  it('preserves order across first mount and keeps later attachments when admission is lost', function()
     local original = context.snapshot()
-    state.session.set_active({ id = 'missing-admission' })
+    session_tabs.reset()
+    local a = { id = 'missing-admission' }
+    state.session.set_active(a)
     connection.protocol = 'v2'
     context.restore({ mentioned_files = { '/tmp/first.lua' } })
     local admission = Promise.new()
-    local submitted
-    state.session.active_observation().submit = function(_, params)
-      submitted = params
-      return admission
-    end
+    local requests = support.record_submissions(connection:observe(a), admission)
     local sending = messaging.send_message('first')
     assert.is_true(vim.wait(1000, function()
-      return submitted ~= nil
+      return #requests == 1
     end))
+    state.session.set_active({ id = 'independent' })
+    messaging.send_message('other'):wait(500)
+    state.session.set_active(a)
+    assert.is_nil(session_tabs.current())
+    session_tabs.ensure_current()
+    local second = messaging.send_message('second')
+    local before = #requests
     context.ChatContext.add_file('/tmp/next.lua')
     admission:reject('connection lost')
     sending:wait()
+    second:wait()
     local remaining = context.snapshot().mentioned_files
+    session_tabs.reset()
     context.restore(original)
-    assert.equals(vim.uri_from_fname(vim.fn.resolve('/tmp/first.lua')), submitted.files[1].server_uri)
+    assert.equals(1, before)
+    assert.equals(2, #requests)
+    assert.equals(vim.uri_from_fname(vim.fn.resolve('/tmp/first.lua')), requests[1].files[1].server_uri)
+    assert.same({}, requests[2].files)
     assert.same({ '/tmp/next.lua' }, remaining)
   end)
 
@@ -2039,41 +2049,28 @@ describe('opencode.services.messaging', function()
     state.session.set_active({ id = 'sess1' })
     state.session.set_user_message_count({})
 
-    local original_context = vim.deepcopy(context.get_context())
-    context.get_context().mentioned_files = { '/tmp/attached.lua' }
-    context.get_context().selections = {
-      {
-        file = { path = '/tmp/attached.lua', name = 'attached.lua', extension = 'lua' },
-        content = 'selected',
-        lines = '1, 2',
-      },
-    }
-
-    local count_before = state.user_message_count['sess1'] or 0
-    local count_during = nil
-
-    local orig = state.session.active_observation().submit
-    state.session.active_observation().submit = function()
-      count_during = state.user_message_count['sess1']
+    local original = context.snapshot()
+    local file = { path = '/tmp/attached.lua', name = 'attached.lua', extension = 'lua' }
+    context.restore({
+      mentioned_files = { file.path },
+      selections = { { file = file, content = 'selected', lines = '1, 2' } },
+    })
+    local observation = state.session.active_observation()
+    local count_during
+    observation.submit = function()
+      count_during = state.user_message_count.sess1
       return Promise.new():reject('Test error')
     end
 
+    assert.equal(0, state.user_message_count.sess1 or 0)
     messaging.send_message('hello world'):wait()
-
-    local count_after = state.user_message_count['sess1'] or 0
-
-    assert.equal(0, count_before)
     assert.equal(1, count_during)
-    assert.equal(0, count_after)
-    assert.is_false(optimistic.is_sending(state.session.active_observation()))
-    assert.equals('failed', optimistic.project(state.session.active_observation(), {})[1].local_status)
+    assert.equal(0, state.user_message_count.sess1 or 0)
+    assert.is_false(optimistic.is_sending(observation))
+    assert.equals('failed', optimistic.project(observation, {})[1].local_status)
     assert.same({}, context.get_context().mentioned_files)
     assert.same({}, context.get_context().selections)
-
-    state.session.active_observation().submit = orig
-    for key, value in pairs(original_context) do
-      context.get_context()[key] = value
-    end
+    context.restore(original)
   end)
 
   it('surfaces an unknown V2 wait without consuming it as success', function()
@@ -2145,32 +2142,6 @@ describe('opencode.services.messaging', function()
     for key, value in pairs(original_context) do
       context.get_context()[key] = value
     end
-  end)
-
-  it('keeps an outstanding submission ordered across a session switch and first panel open', function()
-    session_tabs.reset()
-    connection.protocol = 'v2'
-    local a = { id = 'prior' }
-    state.session.set_active(a)
-    local gate = Promise.new()
-    local requests = support.record_submissions(connection:observe(a), gate)
-    local first = messaging.send_message('first')
-    assert.is_true(vim.wait(500, function()
-      return #requests == 1
-    end))
-    state.session.set_active({ id = 'independent' })
-    messaging.send_message('other'):wait(500)
-    state.session.set_active(a)
-    assert.is_nil(session_tabs.current())
-    session_tabs.ensure_current()
-    local second = messaging.send_message('second')
-    local before = #requests
-    gate:resolve({ kind = 'accepted', completion = Promise.new():resolve(true) })
-    first:wait()
-    second:wait()
-    session_tabs.reset()
-    assert.equals(1, before)
-    assert.equals(2, #requests)
   end)
 
   it('keeps user_message_count nonzero until an accepted submission reaches session idle', function()

@@ -816,6 +816,33 @@ describe('opencode.services.messaging', function()
       assert.same({ cwd .. '/review-probe', cwd .. '/review-probe' }, ids)
     end)
 
+    it('resolves queued skills in the directory restored by the first submission', function()
+      state.session.clear_active()
+      state.ui.set_windows(nil)
+      local target = state.session.submission_target()
+      local opening = Promise.new()
+      local panel = stub(runtime, 'open_target').returns(opening)
+      local selected = skills[1]
+      local a = workflow.run_skill(selected, 'first')
+      local b = workflow.run_skill(selected, 'second')
+      local dir = target.location.directory .. '/lua'
+      target.location, target.server_directory = { directory = dir }, dir
+      target.session, target.restored_from = { id = 'target-A', location = target.location }, target.tab_id
+      state.session.set_active(target.session)
+      local obs = connection:observe(target.session)
+      obs:read().session.location = target.location
+      local sent = support.record_submissions(obs)
+      connection.operations.list_skills = function(_, location)
+        return Promise.new():resolve({ { name = selected.name, id = location.directory } })
+      end
+      opening:resolve(target)
+      a:wait()
+      b:wait()
+      panel:revert()
+      assert.equals(dir, sent[1].skills[1].id)
+      assert.equals(dir, sent[2].skills[1].id)
+    end)
+
     it('does not activate a previous session catalog entry after switching tabs', function()
       set_input({ '/review-probe' })
       local running = workflow.submit_input_prompt()
@@ -2058,15 +2085,16 @@ describe('opencode.services.messaging', function()
         completion = Promise.new():reject('admission_unknown'),
       })
     end
-    local after_run = stub(messaging, 'after_run')
+    local history = stub(require('opencode.history'), 'write')
 
     local result = messaging.send_message('hello'):wait()
 
     assert.is_nil(result)
     assert.is_false(optimistic.is_sending(observation))
     assert.equals('unknown', optimistic.project(observation, {})[1].local_status)
-    assert.stub(after_run).was_called(1)
-    after_run:revert()
+    assert.stub(history).was_called(1)
+    assert.stub(history).was_called_with('hello')
+    history:revert()
   end)
 
   it('clears attachments before submitting the prompt', function()
@@ -2099,8 +2127,11 @@ describe('opencode.services.messaging', function()
       return successful_submission()
     end
 
+    local attached = vim.deepcopy(context.get_context())
     messaging.send_message('hello world'):wait()
 
+    assert.same(attached.mentioned_files, state.last_sent_context.mentioned_files)
+    assert.same(attached.selections, state.last_sent_context.selections)
     assert.same({}, observed_context.mentioned_files)
     assert.same({}, observed_context.selections)
     assert.is_not_nil(observed_context.current_file.sent_at)
@@ -2135,48 +2166,5 @@ describe('opencode.services.messaging', function()
     assert.equals(0, state.user_message_count.sess1)
 
     observation.submit = original_submit
-  end)
-
-  it('clears sent attachments from the active context', function()
-    state.session.set_active({ id = 'sess1' })
-
-    local original_context = vim.deepcopy(context.get_context())
-    local sent_context = {
-      current_file = nil,
-      cursor_data = nil,
-      linter_errors = nil,
-      mentioned_files = { '/tmp/attached.lua' },
-      mentioned_subagents = {},
-      selections = {
-        {
-          file = { path = '/tmp/attached.lua', name = 'attached.lua', extension = 'lua' },
-          content = 'selected',
-          lines = '1, 2',
-        },
-      },
-    }
-    for key, value in pairs(sent_context) do
-      context.get_context()[key] = value
-    end
-
-    messaging.after_run('hello')
-
-    assert.same({}, context.get_context().mentioned_files)
-    assert.same({}, context.get_context().selections)
-
-    for key, value in pairs(original_context) do
-      context.get_context()[key] = value
-    end
-  end)
-
-  it('preserves a two-argument sent context passed to after_run', function()
-    state.session.set_active({ id = 'sess1' })
-    local sent_context = {
-      mentioned_files = { '/tmp/attached.lua' },
-      selections = { { content = 'selected' } },
-    }
-    messaging.after_run('hello', sent_context)
-
-    assert.same(sent_context, state.last_sent_context)
   end)
 end)

@@ -17,12 +17,13 @@ local function preview(name)
 end
 
 local function message(opts)
-  local input = messaging.capture_submission(opts)
-  input.previous = state.last_sent_context
-  input.editor = Promise.spawn(function()
-    return input.capture(input.previous)
-  end):wait()
-  return context.ChatContext.assemble_message('hello', input.editor, input.previous, input.context), input
+  local input = messaging
+    .with_submission(opts, function(turn)
+      turn.editor = turn.capture(state.last_sent_context)
+      return turn
+    end)
+    :wait()
+  return context.ChatContext.assemble_message('hello', input.editor, state.last_sent_context, input.context), input
 end
 
 describe('recipe context providers', function()

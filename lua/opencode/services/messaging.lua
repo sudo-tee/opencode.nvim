@@ -125,7 +125,13 @@ local function submit_message(lease, target, input, prompt)
     end
     admitted = true
     if state.opencode_server == lease.connection and owns_session(tab_id, session_id) then
-      M.after_run(prompt, tab_id, input.context)
+      if tab_id then
+        session_tabs.set_last_sent_context(tab_id, input.context)
+      else
+        state.session.set_last_sent_context(vim.deepcopy(input.context))
+      end
+      require('opencode.history').write(prompt)
+      vim.g.opencode_abort_count = 0
       agent_model.apply_message_update(tab_id, model_update)
     end
     input.release()
@@ -145,11 +151,16 @@ local function submit_message(lease, target, input, prompt)
   return result
 end
 
-local function resolve_skill(lease, skill, target)
+local function resolve_skill(lease, skill, input)
   local connection = lease.connection
-  local location = lease.observation:read().session.location
+  local origin, target = input.target, input.bound
   if type(skill) ~= 'string' then
-    if connection == target.connection and (not location or location.directory == target.server_directory) then
+    -- The catalog belongs to the invocation, even when a preceding turn restored the session.
+    if
+      not target.restored_from
+      and connection == origin.connection
+      and origin.server_directory == target.server_directory
+    then
       return skill
     end
     skill = skill.name
@@ -166,10 +177,11 @@ local function resolve_skill(lease, skill, target)
 end
 
 ---@param opts? SendMessageOpts
-function M.capture_submission(opts)
+local function capture_submission(opts)
   local send_opts = vim.deepcopy(opts or {})
   local source = state.session.submission_target()
   local target = send_opts.new_session and state.session.submission_target(true) or source
+  ---@type OpencodeContextConfig
   local explicit_context = config.normalize_context(send_opts.context)
   local submission_context = context.ChatContext.submission_snapshot(explicit_context, send_opts.new_session)
   submission_context.review_comments = vim.tbl_filter(function(comment)
@@ -230,7 +242,7 @@ local with_turn = Promise.async(function(input, action)
 end)
 
 function M.with_submission(opts, action)
-  return with_turn(M.capture_submission(opts), action)
+  return with_turn(capture_submission(opts), action)
 end
 
 local function git_worktree(directory)
@@ -289,47 +301,90 @@ function M.with_command(invocation, action)
   return with_turn({ source = target, target = target, selected = agent_model.capture_selection(state) }, run)
 end
 
-local function acquire(input, target)
-  local connection = state.opencode_server
+local function with_session(input, target, action)
   if not owns_target(target) then
-    not_sent()
-    return nil
+    return not_sent()
   end
+  local connection = state.opencode_server
   local draft = connection
     and { connection = connection, location = target.location, choices = input.selected, mapping = target.mapping }
   local lease = session_runtime.ensure_session(target.tab_id, draft):await()
-  if lease then
-    input.bound = vim.tbl_extend('force', target, { session = lease.session, connection = lease.connection })
+  if not lease then
+    return false
   end
-  return lease
+  input.bound = vim.tbl_extend('force', target, { session = lease.session, connection = lease.connection })
+  local ok, result = pcall(action, lease)
+  lease.release()
+  if not ok then
+    error(result, 0)
+  end
+  return result
 end
 
-local function run_submission(input, captured, prompt, skill, opened)
-  if not captured then
+local function resolve_target(input, skill_panel)
+  local source = ordered_target(input)
+  if not source then
     return not_sent()
   end
-  local target = opened or captured
-  if opened then
-    local restore = opened.restored_from
-      and not captured.session
-      and not input.opts.new_session
-      and (not captured.tab_id or captured.tab_id == opened.restored_from)
-    local same_tab = not captured.tab_id or captured.tab_id == opened.tab_id
-    local same_session = id(captured.session) == id(opened.session)
+  local entry, opts = input.target, input.opts
+  local captured = opts.new_session and entry or source
+  local panel
+  if skill_panel then
+    -- Focusing a bound skill must not change its destination. Only a hidden draft may resume a session.
+    if entry.connection and entry.connection ~= state.opencode_server then
+      return false
+    end
+    local current = entry.tab_id == state.active_session_tab and id(entry.session) == id(state.active_session)
+    if current and not entry.session and not state.ui.is_visible() then
+      panel = skill_panel
+    elseif not entry.session and not entry.tab_id then
+      return false
+    elseif current then
+      session_runtime.open(skill_panel):await()
+    end
+  elseif opts.new_session ~= nil then
+    local active = state.session.submission_target()
+    if source.connection ~= active.connection then
+      return not_sent()
+    end
+    if opts.new_session and (source.tab_id ~= entry.tab_id or entry.location.directory ~= vim.fn.getcwd()) then
+      return not_sent()
+    end
     if
-      (captured.connection and captured.connection ~= opened.connection) or not (restore or same_tab and same_session)
+      source.tab_id == active.tab_id
+      and id(source.session) == id(active.session)
+      and vim.deep_equal(source.location, active.location)
+    then
+      panel = opts
+    elseif opts.new_session or not source.tab_id then
+      return not_sent()
+    end
+  end
+  local target = captured
+  if panel then
+    target = session_runtime.open_target(panel, entry, skill_panel and entry or source):await()
+    if not target then
+      return false
+    end
+    local restore = target.restored_from
+      and not captured.session
+      and not opts.new_session
+      and (not captured.tab_id or captured.tab_id == target.restored_from)
+    local same_tab = not captured.tab_id or captured.tab_id == target.tab_id
+    local same_session = id(captured.session) == id(target.session)
+    if
+      (captured.connection and captured.connection ~= target.connection) or not (restore or same_tab and same_session)
     then
       return not_sent()
     end
   end
-  local entry = input.target
   local cross_directory = entry.location.directory ~= target.location.directory
   if cross_directory then
     if
       not (target.restored_from or captured.restored_from)
       or entry.session
       or not target.session
-      or input.opts.new_session
+      or opts.new_session
     then
       return not_sent()
     end
@@ -337,6 +392,14 @@ local function run_submission(input, captured, prompt, skill, opened)
     if not root or root ~= git_worktree(target.location.directory) then
       return not_sent()
     end
+  end
+  return target, cross_directory
+end
+
+local function run_submission(input, prompt, skill, skill_panel)
+  local target, cross_directory = resolve_target(input, skill_panel)
+  if not target then
+    return false
   end
   local tab_id, session = target.tab_id, target.session
   local connection = state.opencode_server
@@ -356,7 +419,7 @@ local function run_submission(input, captured, prompt, skill, opened)
   if session then
     input.bound = target
   end
-  input.previous = session and (owner and owner.last_sent_context or (not owner and state.last_sent_context))
+  input.previous = session and (owner or state).last_sent_context
   local function available()
     if not tab_id or tab_id == session_tabs.active_id() then
       return context.get_context()
@@ -382,20 +445,11 @@ local function run_submission(input, captured, prompt, skill, opened)
     log.notify(reason or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
     return false
   end
-  local lease = acquire(input, target)
-  if not lease then
-    return false
-  end
-  local observation = lease.observation
-  local function run()
+  return with_session(input, target, function(lease)
+    local observation = lease.observation
     local observed = observation:read()
     local session_fact = observed.session
-    if
-      not session_fact
-      or not observed.sync
-      or not observed.sync.session
-      or observed.sync.session.state ~= 'current'
-    then
+    if not session_fact or observed.sync.session.state ~= 'current' then
       if activate_only then
         error('Session metadata is not ready')
       end
@@ -409,7 +463,7 @@ local function run_submission(input, captured, prompt, skill, opened)
     end
 
     if activate_only then
-      local record = resolve_skill(lease, skill, target)
+      local record = resolve_skill(lease, skill, input)
       if state.session.active_observation() ~= observation then
         error('Active session changed while loading skill')
       end
@@ -433,7 +487,7 @@ local function run_submission(input, captured, prompt, skill, opened)
       end
     end
     if skill then
-      local record = resolve_skill(lease, skill, target)
+      local record = resolve_skill(lease, skill, input)
       if lease.connection.protocol == 'v2' then
         send_opts.skills = { { id = record.id } }
       else
@@ -441,55 +495,13 @@ local function run_submission(input, captured, prompt, skill, opened)
       end
     end
     return submit_message(lease, input.bound, input, prompt)
-  end
-  ---@type boolean, any
-  local ok, result = pcall(run)
-  lease.release()
-  if not ok then
-    error(result, 0)
-  end
-  return result
+  end)
 end
 
 function M.send_message(prompt, options, restore_unsent)
   return M.with_submission(options, function(input)
-    local opts = input.opts
-    local source = ordered_target(input)
-    local open_panel = opts.new_session ~= nil
-    local opened
-    if open_panel then
-      if not source then
-        return not_sent()
-      end
-      local active = state.session.submission_target()
-      if source.connection ~= active.connection then
-        return not_sent()
-      end
-      if
-        opts.new_session
-        and (
-          source.tab_id ~= input.target.tab_id
-          or not vim.deep_equal(input.target.location, state.session.submission_target(true).location)
-        )
-      then
-        return not_sent()
-      end
-      if
-        source.tab_id == active.tab_id
-        and id(source.session) == id(active.session)
-        and vim.deep_equal(source.location, active.location)
-      then
-        opened = session_runtime.open_target(opts, input.target, source):await()
-        if not opened then
-          return false
-        end
-      elseif opts.new_session or not source.tab_id then
-        return not_sent()
-      end
-    end
-    local captured = opts.new_session and input.target or source
-    local result = run_submission(input, captured, prompt, nil, opened)
-    if result == false and not open_panel and restore_unsent then
+    local result = run_submission(input, prompt)
+    if result == false and input.opts.new_session == nil and restore_unsent then
       restore_unsent(input.bound and input.bound.session.id)
     end
     return result
@@ -499,16 +511,17 @@ end
 ---@param skill string|table Name or entry from the invocation target's catalog
 ---@param prompt? string User instructions; omitted or empty activates the skill directly
 --- Resolves after activation or prompt completion; rejects on catalog/activation failure.
-M.run_skill = Promise.async(function(skill, prompt, invocation, opened)
+function M.run_skill(skill, prompt, invocation, panel)
   local function run(input)
-    local captured = input.opts.new_session and input.target or ordered_target(input)
-    return run_submission(input, captured, prompt or '', skill, invocation and opened)
+    return run_submission(input, prompt or '', skill, panel)
   end
   if invocation then
-    return run(invocation)
+    return Promise.spawn(function()
+      return run(invocation)
+    end)
   end
-  return M.with_submission(nil, run):await()
-end)
+  return M.with_submission(nil, run)
+end
 
 ---Send a catalog-resolved user command, materializing a draft only when executing it.
 ---Returns false if no session can be acquired; rejects on request failure.
@@ -522,84 +535,36 @@ M.send_user_command = Promise.async(
       end)
     end
     local target = invocation.target
-    local lease = acquire(invocation, target)
-    if not lease then
-      return false
-    end
-    if not bound_view(lease, target) then
-      lease.release()
-      return not_sent()
-    end
-    -- The server can publish the expanded prompt before the command response arrives.
-    -- Without an ID to match it, show sending feedback in the footer only.
-    local finish_request
-    if lease.connection.protocol == 'v2' then
-      finish_request = optimistic.begin_request(lease.observation)
-    end
-    local connection, session_id = lease.connection, lease.session.id
-    local ok, result = pcall(function()
-      if connection.protocol == 'v2' then
-        -- V2 may await agent/model updates before issuing the command POST.
-        return connection.operations
-          .send_command(connection, session_id, target.location, input, function()
-            if not bound_view(lease, target) then
-              return not_sent()
-            end
-            invocation.release()
-            return true
-          end)
-          :await()
+    return with_session(invocation, target, function(lease)
+      if not bound_view(lease, target) then
+        return not_sent()
       end
-      local request = connection.operations.send_command(
-        connection,
-        session_id,
-        target.location,
-        input,
-        target.mapping.to_server,
-        target.mapping.to_host
-      )
-      invocation.release()
-      return request:await()
+      local connection, session_id = lease.connection, lease.session.id
+      local send = connection.operations.send_command
+      if connection.protocol ~= 'v2' then
+        local request =
+          send(connection, session_id, target.location, input, target.mapping.to_server, target.mapping.to_host)
+        invocation.release()
+        return request:await()
+      end
+      -- V2 may await agent/model updates before POST. The expanded prompt has no local ID.
+      local finish = optimistic.begin_request(lease.observation)
+      local ok, result = pcall(function()
+        return send(connection, session_id, target.location, input, function()
+          if not bound_view(lease, target) then
+            return not_sent()
+          end
+          invocation.release()
+          return true
+        end):await()
+      end)
+      finish()
+      if not ok then
+        error(result, 0)
+      end
+      return result
     end)
-    if finish_request then
-      finish_request()
-    end
-    lease.release()
-    if not ok then
-      error(result, 0)
-    end
-    return result
   end
 )
-
----@param prompt string
----@param tab_id? string|OpencodeContext
----@param submission_context? OpencodeContext
-function M.after_run(prompt, tab_id, submission_context)
-  if type(tab_id) == 'table' and submission_context == nil then
-    submission_context = tab_id
-    tab_id = nil
-  end
-  ---@cast tab_id string?
-  ---@cast submission_context OpencodeContext?
-
-  if tab_id then
-    local runtime = session_tabs.get(tab_id)
-    if runtime then
-      if not runtime.context_data and submission_context then
-        runtime.context_data = vim.deepcopy(submission_context)
-      end
-      session_tabs.set_last_sent_context(tab_id, submission_context or runtime.context_data)
-    end
-  else
-    local context_sent = vim.deepcopy(submission_context or context.get_context())
-    if not submission_context then
-      context.consume_attachments(context_sent)
-    end
-    state.session.set_last_sent_context(context_sent)
-  end
-  require('opencode.history').write(prompt)
-  vim.g.opencode_abort_count = 0
-end
 
 return M

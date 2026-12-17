@@ -49,7 +49,7 @@ describe('session tab lifecycle', function()
     state.model.set_model('provider/model')
     state.model.clear_mode()
     replace(context, 'load', nil)
-    replace(messaging, 'after_run', nil)
+    replace(require('opencode.history'), 'write', nil)
 
     local requests = {}
     local connection = support.mock_connection()

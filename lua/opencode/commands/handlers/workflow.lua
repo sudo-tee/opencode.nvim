@@ -51,46 +51,14 @@ end
 
 ---@param skill string|table
 ---@param prompt? string
-M.actions.run_skill = Promise.async(function(skill, prompt, invocation)
-  local messaging = require('opencode.services.messaging')
-  if not invocation then
-    return messaging
-      .with_submission(nil, function(input)
-        return M.actions.run_skill(skill, prompt, input):await()
-      end)
-      :await()
-  end
-  local target = invocation.target
-  local opened
-  if invocation.before then
-    invocation.before:await()
-  end
-  if target.connection and target.connection ~= state.opencode_server then
-    return false
-  end
-  if
-    not target.session
-    and target.tab_id == state.active_session_tab
-    and not state.active_session
-    and not state.ui.is_visible()
-  then
-    opened = session_runtime.open_target({ new_session = false, focus = 'output' }, target):await()
-    if not opened then
-      return false
-    end
-    if type(skill) == 'table' then
-      skill = skill.name
-    end
-  elseif not target.session and not target.tab_id then
-    return false
-  elseif
-    target.tab_id == state.active_session_tab
-    and (target.session and target.session.id) == (state.active_session and state.active_session.id)
-  then
-    session_runtime.open({ new_session = false, focus = 'output' }):await()
-  end
-  return messaging.run_skill(skill, prompt, invocation, opened):await()
-end)
+function M.actions.run_skill(skill, prompt, invocation)
+  return require('opencode.services.messaging').run_skill(
+    skill,
+    prompt,
+    invocation,
+    { new_session = false, focus = 'output' }
+  )
+end
 
 ---@param debug_action string
 local function run_debug_action(debug_action)

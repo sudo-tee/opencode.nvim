@@ -17,24 +17,6 @@ local M = {
   actions = {},
 }
 
----@param command string
----@param args string[]|nil
-local function schedule_slash_history(command, args)
-  local joined_args = args and table.concat(args, ' ') or ''
-  vim.schedule(function()
-    history.write('/' .. command .. ' ' .. joined_args)
-  end)
-end
-
----@param args string[]|nil
----@return string
-local function join_args(args)
-  if not args then
-    return ''
-  end
-  return table.concat(args, ' ')
-end
-
 ---@param prompt string
 ---@param opts? SendMessageOpts
 function M.actions.run(prompt, opts)
@@ -372,13 +354,32 @@ function M.actions.mention_file()
   end)
 end
 
+local function submit_command(turn, name, args, model, agent)
+  local arguments = args and table.concat(args, ' ') or ''
+  local result = require('opencode.services.messaging')
+    .send_user_command({
+      command = name,
+      arguments = arguments,
+      model = model or turn.selected.model,
+      agent = agent or turn.selected.mode,
+      variant = turn.selected.variant,
+    }, turn)
+    :await()
+  if result ~= false then
+    vim.schedule(function()
+      history.write('/' .. name .. ' ' .. arguments)
+    end)
+  end
+  return result
+end
+
 --- Runs a user-defined command by name.
 ---@param name string
 ---@param args? string[]
 function M.actions.run_user_command(name, args, invocation, user_commands)
   local messaging = require('opencode.services.messaging')
   return messaging.with_command(invocation, function(turn)
-    local target, selected = turn.target, turn.selected
+    local target = turn.target
     if not user_commands then
       if target.tab_id == state.active_session_tab then
         if target.session then
@@ -402,29 +403,15 @@ function M.actions.run_user_command(name, args, invocation, user_commands)
       return
     end
 
-    local model = command_cfg.model or selected.model
-    local agent = command_cfg.agent or selected.mode
-
-    if command_cfg.agent then
+    local model, agent = command_cfg.model, command_cfg.agent
+    if agent then
       local available_agents = config_file.get_opencode_agents(target):await()
       if vim.tbl_contains(available_agents, agent) then
         agent_model.switch_to_mode(agent, target, available_agents):await()
       end
     end
 
-    local result = messaging
-      .send_user_command({
-        command = name,
-        arguments = join_args(args),
-        model = model,
-        agent = agent,
-        variant = selected.variant,
-      }, turn)
-      :await()
-    if result ~= false then
-      schedule_slash_history(name, args)
-    end
-    return result
+    return submit_command(turn, name, args, model, agent)
   end)
 end
 
@@ -520,19 +507,7 @@ M.actions.review = Promise.async(function(args)
   local messaging = require('opencode.services.messaging')
   return messaging.with_command(nil, function(turn)
     window_handler.actions.open_input():await()
-    local result = messaging
-      .send_user_command({
-        command = 'review',
-        arguments = join_args(args),
-        model = turn.selected.model,
-        agent = turn.selected.mode,
-        variant = turn.selected.variant,
-      }, turn)
-      :await()
-    if result ~= false then
-      schedule_slash_history('review', args)
-    end
-    return result
+    return submit_command(turn, 'review', args)
   end)
 end)
 

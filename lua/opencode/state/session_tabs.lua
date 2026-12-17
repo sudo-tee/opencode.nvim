@@ -582,41 +582,53 @@ function M.update_model_state(tab_id, update)
   end
 end
 
+-- Before the first panel, active sessions can change independently. The empty key is the unbound draft.
 ---@type table<string, OpencodeSubmissionOrder>
-local untabbed = {}
+local unmounted = {}
 
-local function queue_key(target)
-  return target.session and target.session.id or target.location.directory
+local function register(runtime, key)
+  if key then
+    runtime.submission_order, unmounted[key] = unmounted[key], nil
+  end
+  runtimes[runtime.id] = runtime
 end
 
----@param target OpencodeSubmissionTarget
----@param session_id? string
+local function mount_current(preserve_ui)
+  local runtime = runtime_from_current(new_id(), preserve_ui)
+  register(runtime, runtime.active_session and runtime.active_session.id or '')
+  renderer_context.select(runtime.renderer_context)
+  store.set('active_session_tab', runtime.id)
+  verify_unique_session_tabs('mount_current')
+  return runtime
+end
+
+---@param source OpencodeSubmissionTarget
 ---@return OpencodeSubmissionOrder
-function M.submission_order(target, session_id)
-  local tab = target.tab_id and runtimes[target.tab_id]
-  local key = not tab and queue_key(target)
-  local order = tab and tab.submission_order or (key and untabbed[key])
-  if not order or (order.connection and order.connection ~= target.connection) then
-    order = { session_id = session_id, connection = target.connection }
+function M.submission_order(source)
+  local session_id = source.session and source.session.id
+  local tab = source.tab_id and runtimes[source.tab_id]
+  local key = session_id or ''
+  local order = tab and tab.submission_order or (not tab and unmounted[key])
+  if not order or (order.connection and order.connection ~= source.connection) then
+    order = { session_id = session_id, connection = source.connection }
     if tab then
       tab.submission_order = order
     else
-      untabbed[key] = order
+      unmounted[key] = order
     end
   end
   return order
 end
 
-function M.release_order(target, order)
-  local key = not target.tab_id and queue_key(target)
-  if key and #order == 0 and untabbed[key] == order then
-    untabbed[key] = nil
+function M.release_order(source, order)
+  local key = source.session and source.session.id or ''
+  if #order == 0 and unmounted[key] == order then
+    unmounted[key] = nil
   end
 end
 
----@param invocation? OpencodeSubmissionTarget
 ---@return OpencodeSessionTabRuntime
-function M.ensure_current(invocation)
+function M.ensure_current()
   local id = store.get('active_session_tab')
   if id and runtimes[id] then
     capture_runtime(id)
@@ -631,18 +643,7 @@ function M.ensure_current(invocation)
     return existing
   end
 
-  id = new_id()
-  local runtime = runtime_from_current(id, false)
-  if invocation and not invocation.tab_id then
-    -- Move rather than share: closing this tab must free the directory for another draft.
-    local key = queue_key(invocation)
-    runtime.submission_order, untabbed[key] = untabbed[key], nil
-  end
-  runtimes[id] = runtime
-  renderer_context.select(runtime.renderer_context)
-  store.set('active_session_tab', id)
-  verify_unique_session_tabs('ensure_current')
-  return runtime
+  return mount_current(false)
 end
 
 ---@param runtime OpencodeSessionTabRuntime
@@ -699,7 +700,7 @@ function M.create(session, mapping)
   runtime.user_message_count = {}
   runtime.cost = 0
   runtime.tokens_count = 0
-  runtimes[runtime.id] = runtime
+  register(runtime, session and session.id)
   notify_change()
   verify_unique_session_tabs('create')
   return runtime
@@ -752,7 +753,7 @@ end
 
 ---Reset the in-memory tab registry. Intended for teardown and tests.
 function M.reset()
-  untabbed = {}
+  unmounted = {}
   for _, runtime in pairs(runtimes) do
     runtime.renderer_context:close()
   end
@@ -771,11 +772,7 @@ function M.setup()
   end
   setup_done = true
 
-  local runtime = runtime_from_current(new_id(), true)
-  runtimes[runtime.id] = runtime
-  renderer_context.select(runtime.renderer_context)
-  store.set('active_session_tab', runtime.id)
-  verify_unique_session_tabs('setup')
+  mount_current(true)
 end
 
 return M

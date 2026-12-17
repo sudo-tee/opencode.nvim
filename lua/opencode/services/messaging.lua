@@ -205,8 +205,7 @@ end
 
 ---Collections may overlap. Only an earlier submission to this target delays a decision.
 local with_turn = Promise.async(function(input, action)
-  local target = input.target
-  local order = session_tabs.submission_order(target, id(input.source.session))
+  local order = session_tabs.submission_order(input.source)
   local last, done = order[#order], Promise.new()
   local before = last and last.done
   input.order, input.before = order, before
@@ -218,7 +217,7 @@ local with_turn = Promise.async(function(input, action)
     local previous = before and before:await()
     table.remove(order, 1)
     done:resolve(input.bound or previous)
-    session_tabs.release_order(target, order)
+    session_tabs.release_order(input.source, order)
   end
   input.release = release
   local ok, result = pcall(function()

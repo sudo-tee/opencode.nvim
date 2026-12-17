@@ -2147,6 +2147,32 @@ describe('opencode.services.messaging', function()
     end
   end)
 
+  it('keeps an outstanding submission ordered across a session switch and first panel open', function()
+    session_tabs.reset()
+    connection.protocol = 'v2'
+    local a = { id = 'prior' }
+    state.session.set_active(a)
+    local gate = Promise.new()
+    local requests = support.record_submissions(connection:observe(a), gate)
+    local first = messaging.send_message('first')
+    assert.is_true(vim.wait(500, function()
+      return #requests == 1
+    end))
+    state.session.set_active({ id = 'independent' })
+    messaging.send_message('other'):wait(500)
+    state.session.set_active(a)
+    assert.is_nil(session_tabs.current())
+    session_tabs.ensure_current()
+    local second = messaging.send_message('second')
+    local before = #requests
+    gate:resolve({ kind = 'accepted', completion = Promise.new():resolve(true) })
+    first:wait()
+    second:wait()
+    session_tabs.reset()
+    assert.equals(1, before)
+    assert.equals(2, #requests)
+  end)
+
   it('keeps user_message_count nonzero until an accepted submission reaches session idle', function()
     state.session.set_active({ id = 'sess1' })
     state.session.set_user_message_count({})

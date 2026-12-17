@@ -4,6 +4,7 @@ local Promise = require('opencode.promise')
 local state = require('opencode.state')
 local runtime = require('opencode.services.session_runtime')
 local commands = require('opencode.commands.handlers.workflow').command_defs
+local support = require('tests.unit.services_spec_support')
 
 describe('Git diff context on disk', function()
   it('rejects a failed Git query with its diagnostic', function()
@@ -27,7 +28,7 @@ describe('git_diff command destinations', function()
     expected = {}
     git_env = { vim.env.GIT_DIR, vim.env.GIT_WORK_TREE, vim.env.GIT_INDEX_FILE }
     previous_connection = state.opencode_server
-    connection = require('tests.unit.services_spec_support').mock_connection()
+    connection = support.mock_connection()
     connection.protocol = 'v2'
     local tabs = state.session_tabs
     local function create(name, driver)
@@ -87,19 +88,15 @@ describe('git_diff command destinations', function()
     vim.env.GIT_DIR, vim.env.GIT_WORK_TREE, vim.env.GIT_INDEX_FILE = cwd .. '/.git', cwd, root .. '/wrong-index'
     local received = {}
     for _, tab in ipairs({ a, b }) do
-      local observation = connection:observe(tab.active_session)
-      local submit = observation.submit
-      observation.submit = function(self, request)
-        received[self:read().session.id] = request.context
-        return submit(self, request)
-      end
+      received[tab.active_session.id] = support.record_submissions(connection:observe(tab.active_session))
     end
     commands.run.execute({ 'inspect', '#git_diff' }):wait()
     commands.run_new.execute({ 'inspect', '#git_diff' }):wait()
     for name, staged in pairs(expected) do
+      assert.equals(1, #received[name])
       assert.same(
         { { text = '```\n' .. staged .. '\n```', source = { kind = 'provider', file_name = 'git_diff' } } },
-        received[name]
+        received[name][1].context
       )
     end
   end)

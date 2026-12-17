@@ -23,22 +23,6 @@ local function successful_submission(message)
   return Promise.new():resolve(result)
 end
 
-local function review_comment(file, session_id, code)
-  return {
-    id = 17,
-    file = file,
-    session_id = session_id,
-    side = 'after',
-    start_line = 1,
-    end_line = 1,
-    anchor_side_line = 1,
-    context_before = {},
-    context_after = {},
-    code = code,
-    comment = 'version-one',
-  }
-end
-
 describe('opencode.services.messaging', function()
   local connection
 
@@ -48,7 +32,6 @@ describe('opencode.services.messaging', function()
     local model = require('opencode.services.agent_model')
     stub(model, 'ensure_current_mode').returns(Promise.new():resolve(true))
     stub(model, 'sync_from_server')
-    stub(require('opencode.services.session_tab_persistence'), 'restore')
     return replacements
   end
 
@@ -199,6 +182,7 @@ describe('opencode.services.messaging', function()
         submissions, guard_calls = {}, {}
         local gate = Promise.new()
         local stubs = headless_panel()
+        stub(require('opencode.services.session_tab_persistence'), 'restore')
         stub(require('opencode.server_job'), 'ensure_server').returns(gate)
         local fresh = connection:observe({ id = 'new-target', location = { directory = editor_dir } })
         fresh.submit = connection:observe(first.active_session).submit
@@ -210,11 +194,7 @@ describe('opencode.services.messaging', function()
         local queued = stage == 'queued'
         local admission = Promise.new()
         if queued then
-          local observation = connection:observe(first.active_session)
-          local submit = observation.submit
-          observation.submit = function(self, request)
-            return request.text == 'hold' and admission or submit(self, request)
-          end
+          support.record_submissions(connection:observe(first.active_session), admission)
           messaging.send_message('hold')
         end
         seen = {}
@@ -736,20 +716,17 @@ describe('opencode.services.messaging', function()
           return Promise.new():resolve({ id = id, location = { directory = directory } })
         end
         local startup = Promise.new()
-        local server = stub(require('opencode.server_job'), 'ensure_server').returns(startup)
+        local stubs = headless_panel()
+        stub(require('opencode.server_job'), 'ensure_server').returns(startup)
         connection.operations.get_current_project = function()
           return Promise.new():resolve({ id = 'test-open-target-' .. change })
         end
-        local load = stub(persistence, 'load').returns({
+        stub(persistence, 'load').returns({
           active_index = 1,
           tabs = {
             { directory = directory, session_id = 'target-A' },
           },
         })
-        local ui = stub(require('opencode.ui.ui'), 'prepare_windows').returns(false)
-        local model = require('opencode.services.agent_model')
-        local mode = stub(model, 'ensure_current_mode').returns(Promise.new():resolve(true))
-        local sync = stub(model, 'sync_from_server')
         catalog:resolve(skills)
         local name = 'cold-' .. change
         require('opencode').register_context_provider({
@@ -785,11 +762,7 @@ describe('opencode.services.messaging', function()
         local ok, result = pcall(running.wait, running)
         vim.env.GIT_DIR, vim.env.GIT_WORK_TREE = git_dir, git_tree
         vim.fn.chdir(cwd)
-        sync:revert()
-        mode:revert()
-        ui:revert()
-        load:revert()
-        server:revert()
+        stubs:revert()
         config.ui.restore_tabs_on_startup = previous_restore
         config.server.url = previous_url
         config.context.providers[name] = { enabled = false }
@@ -856,7 +829,7 @@ describe('opencode.services.messaging', function()
     it('retains edits to the same comment and selection while awaiting the skill catalog', function()
       local path = vim.fn.getcwd() .. '/Makefile'
       context.restore({
-        review_comments = { review_comment(path, 'target-A', 'old line') },
+        review_comments = { support.review_comment(path, 'target-A', 'old line') },
         selections = { { file = { path = path, name = 'Makefile' }, lines = '1-1', content = 'first selection' } },
       })
       local submitted
@@ -913,7 +886,7 @@ describe('opencode.services.messaging', function()
 
       it('retains the guarded file label and reviewed text while a diff is outstanding', function()
         local path = cwd .. '/Makefile'
-        local reviewed = review_comment(path, 'target-A', lines[1])
+        local reviewed = support.review_comment(path, 'target-A', lines[1])
         reviewed.from = 'previous'
         context.restore({ review_comments = { reviewed } })
         local diff = Promise.new()
@@ -983,12 +956,14 @@ describe('opencode.services.messaging', function()
           state.jobs.set_server(nil)
         end
         local stubs = headless_panel()
+        stub(require('opencode.services.session_tab_persistence'), 'restore')
         stub(require('opencode.server_job'), 'ensure_server').invokes(function()
           state.jobs.set_server(connection)
           return Promise.new():resolve(connection)
         end)
         local collection, admission = Promise.new(), Promise.new()
-        local calls, requests = 0, {}
+        local requests = support.record_submissions(observation, admission)
+        local calls = 0
         require('opencode').register_context_provider({
           name = start,
           collect = function()
@@ -996,11 +971,6 @@ describe('opencode.services.messaging', function()
             return calls == 1 and collection or {}
           end,
         })
-        local submit = observation.submit
-        observation.submit = function(self, req)
-          requests[#requests + 1] = req.text
-          return req.text == 'first' and admission or submit(self, req)
-        end
         local first = messaging.send_message('first', { new_session = new, focus = 'output' })
         local collecting = messaging.send_message('during collect')
         collection:resolve({})
@@ -1009,15 +979,18 @@ describe('opencode.services.messaging', function()
           return #requests > 0
         end))
         local admitting = messaging.send_message('during admission')
-        local before = vim.list_slice(requests)
+        local before_admission = #requests
         admission:resolve({ kind = 'accepted', completion = Promise.new():resolve(true) })
         first:wait()
         collecting:wait()
         admitting:wait()
         config.context.providers[start] = { enabled = false }
         stubs:revert()
-        assert.same({ 'first' }, before)
-        assert.same({ 'first', 'during collect', 'during admission' }, requests)
+        assert.equals(1, before_admission)
+        assert.equals(3, #requests)
+        assert.equals('first', requests[1].text)
+        assert.equals('during collect', requests[2].text)
+        assert.equals('during admission', requests[3].text)
         assert.stub(create).was_called(1)
       end)
     end
@@ -1038,11 +1011,7 @@ describe('opencode.services.messaging', function()
         active_index = 1,
         tabs = { { session_id = 'unrelated', directory = vim.fn.getcwd() } },
       })
-      local sent, submit = {}, observation.submit
-      observation.submit = function(self, request)
-        sent[#sent + 1] = request
-        return submit(self, request)
-      end
+      local sent = support.record_submissions(observation)
       local first = messaging.send_message('with attachment')
       watching:wait()
       local second = messaging.send_message('queued')
@@ -1058,12 +1027,9 @@ describe('opencode.services.messaging', function()
       config.ui.restore_tabs_on_startup = previous
       context.restore(saved)
       assert.equals('draft-skill', tab.active_session.id)
-      assert.same(
-        { 'with attachment', 'queued' },
-        vim.tbl_map(function(request)
-          return request.text
-        end, sent)
-      )
+      assert.equals(2, #sent)
+      assert.equals('with attachment', sent[1].text)
+      assert.equals('queued', sent[2].text)
       assert.equals(vim.uri_from_fname(path), sent[1].files[1].server_uri)
       assert.same({}, sent[2].files)
     end)
@@ -1955,7 +1921,7 @@ describe('opencode.services.messaging', function()
     connection.protocol = 'v2'
     connection.session_facts['readonly-review'] = { parentID = 'parent' }
     state.session.set_active({ id = 'readonly-review', parentID = 'parent' })
-    local comment = review_comment(vim.fn.getcwd() .. '/Makefile', 'readonly-review', '')
+    local comment = support.review_comment(vim.fn.getcwd() .. '/Makefile', 'readonly-review', '')
     comment.from = 'turn'
     context.restore({ review_comments = { comment } })
     local diff = stub(connection.operations, 'diff_session')

@@ -5,6 +5,7 @@ local state = require('opencode.state')
 local messaging = require('opencode.services.messaging')
 local Promise = require('opencode.promise')
 local picker = require('opencode.ui.completion.context').get_source()
+local support = require('tests.unit.services_spec_support')
 
 local function preview(name)
   for _, entry in ipairs(picker.complete({ trigger_char = '#', input = '' }):wait()) do
@@ -145,20 +146,18 @@ describe('recipe context providers', function()
     it('uses the original mount while collecting, creating and sending again after a change to ' .. change, function()
       local cwd = vim.fn.getcwd()
       local tabs, old_server = state.session_tabs, state.opencode_server
-      local connection = require('tests.unit.services_spec_support').mock_connection()
+      local connection = support.mock_connection()
       connection.protocol = 'v2'
       connection.operations.create_session = require('opencode.protocols.v2.operations').create_session
       connection.operations.get_config = function()
         return Promise.new():resolve({ model = 'test/model' })
       end
-      local created_at, files, observe = nil, {}, connection.observe
+      local created_at, requests, observe = nil, nil, connection.observe
       connection.observe = function(self, ref)
-        local obs = observe(self, ref)
-        obs.submit = function(_, req)
-          files[#files + 1] = req.files[1].server_uri
-          return Promise.new():resolve({ kind = 'reply', completion = Promise.new():resolve({ kind = 'reply' }) })
-        end
-        return obs
+        local observation = observe(self, ref)
+        connection.observe = observe
+        requests = support.record_submissions(observation)
+        return observation
       end
       local request = require('luassert.stub')(require('opencode.transport'), 'request', function(_, req)
         created_at = vim.json.decode(req.body).location
@@ -203,7 +202,10 @@ describe('recipe context providers', function()
       assert.equals('/app', server_dir)
       assert.same({ directory = '/app' }, created_at)
       assert.same({ { alias, file, cwd .. '/README.md' }, { file } }, checks)
-      assert.same({ 'file:///app/Makefile', 'file:///app/Makefile' }, files)
+      assert.equals(2, #requests)
+      for _, req in ipairs(requests) do
+        assert.equals('file:///app/Makefile', req.files[1].server_uri)
+      end
       assert.same({ vim.fn.getcwd(), vim.fn.getcwd() }, { first_cwd, second_cwd })
     end)
   end
@@ -337,7 +339,7 @@ describe('recipe context providers', function()
 
     before_each(function()
       server, windows = state.opencode_server, state.windows
-      local connection = require('tests.unit.services_spec_support').mock_connection()
+      local connection = support.mock_connection()
       connection.protocol = 'v2'
       local tab = state.session_tabs.create({ id = 'provider-session' })
       state.session_tabs.activate(tab)
@@ -401,15 +403,10 @@ describe('recipe context providers', function()
         end,
       })
       items, other = first, { { text = 'second' } }
-      local notices, requests = {}, {}
+      local notices, requests = {}, support.record_submissions(observation)
       local notify = require('luassert.stub')(require('opencode.log'), 'notify', function(msg)
         notices[#notices + 1] = msg
       end)
-      local submit = observation.submit
-      observation.submit = function(self, req)
-        requests[#requests + 1] = req
-        return submit(self, req)
-      end
       local sending = messaging.send_message('deadline')
       first:resolve({ { text = 'first' } })
       sending:wait(3000)
@@ -445,31 +442,14 @@ describe('recipe context providers', function()
         mentioned_files = { file },
         mentioned_subagents = { 'editor' },
         selections = { { file = { path = file, name = 'Makefile' }, content = 'excerpt', lines = '1-1' } },
-        review_comments = {
-          {
-            id = 1,
-            file = file,
-            session_id = 'provider-session',
-            comment = 'note',
-            code = 'line',
-            side = 'after',
-            start_line = 1,
-            end_line = 1,
-            anchor_side_line = 1,
-            context_before = {},
-            context_after = {},
-          },
-        },
+        review_comments = { support.review_comment(file, 'provider-session', 'line') },
       })
-      local requests = {}
-      local submit = observation.submit
-      observation.submit = function(self, request)
-        requests[#requests + 1] = request
-        return request.text == 'slow' and admission or submit(self, request)
-      end
+      local requests = support.record_submissions(observation, admission)
       local first = messaging.send_message('slow')
       items = offered
-      local second = messaging.send_message('fast')
+      local opts = {}
+      local second = messaging.send_message('fast', opts)
+      opts.new_session = true
       assert.equals(2, calls)
       assert.same({}, requests)
       gate:resolve(vim.list_extend(vim.deepcopy(items), { vim.deepcopy(items[1]) }))

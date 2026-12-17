@@ -92,6 +92,34 @@ function M.mock_connection()
   return connection
 end
 
+function M.review_comment(file, session_id, code)
+  return {
+    id = 17,
+    file = file,
+    session_id = session_id,
+    side = 'after',
+    start_line = 1,
+    end_line = 1,
+    anchor_side_line = 1,
+    context_before = {},
+    context_after = {},
+    code = code,
+    comment = 'version-one',
+  }
+end
+
+function M.record_submissions(observation, first_admission)
+  local requests, submit = {}, observation.submit
+  observation.submit = function(self, request, ...)
+    requests[#requests + 1] = request
+    if #requests == 1 and first_admission then
+      return first_admission
+    end
+    return submit(self, request, ...)
+  end
+  return requests
+end
+
 function M.snapshot_state()
   return {
     state = vim.deepcopy(state),

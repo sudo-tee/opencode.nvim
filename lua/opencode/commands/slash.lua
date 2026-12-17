@@ -101,13 +101,13 @@ local function custom_command(slash_cmd, def)
   }
 end
 
-local function user_command(name, def)
+local function catalog_command(command, name, description)
   return {
     slash_cmd = '/' .. name,
-    desc = def.description or 'User command',
+    desc = description,
     args = true,
     fn = function(args)
-      return dispatch_parsed('command', vim.list_extend({ name }, args or {}))
+      return dispatch_parsed(command, vim.list_extend({ name }, args or {}))
     end,
   }
 end
@@ -118,23 +118,6 @@ local function list_skills(connection, location, mapping)
     return connection.operations.list_skills(connection, location, mapping.to_server, mapping.to_host):await()
   end)
   return ok and skills or {}
-end
-
-local function skill_command(skill, invocation, run_skill)
-  return {
-    slash_cmd = '/' .. skill.name,
-    desc = skill.description or 'Skill',
-    args = true,
-    fn = function(args)
-      local parsed = commands.build_parsed_intent('skill', vim.list_extend({ skill.name }, args or {}))
-      if not run_skill then
-        return commands.execute_parsed_intent(parsed)
-      end
-      return commands.execute_parsed_intent(parsed, function(actual)
-        return run_skill(actual[1] == skill.name and skill or actual[1], table.concat(actual, ' ', 2), invocation)
-      end)
-    end,
-  }
 end
 
 M.get_commands = Promise.async(function()
@@ -159,14 +142,14 @@ M.get_commands = Promise.async(function()
   if user_commands then
     for name, def in pairs(user_commands) do
       if not custom_commands[name] then
-        table.insert(result, user_command(name, def))
+        table.insert(result, catalog_command('command', name, def.description or 'User command'))
       end
     end
   end
 
   for _, skill in ipairs(list_skills(connection or state.opencode_server, { directory = directory })) do
     if not custom_commands[skill.name] then
-      table.insert(result, skill_command(skill))
+      table.insert(result, catalog_command('skill', skill.name, skill.description or 'Skill'))
     end
   end
   return result
@@ -197,19 +180,24 @@ function M.execute_input(command, run_skill, restore_unsent, run_command)
       restore_unsent()
       error(user_commands, 0)
     end
+    local function restore_if_unsent(result)
+      if result == false and restore_unsent then
+        restore_unsent(invocation.bound and invocation.bound.session.id)
+      end
+      return result
+    end
+    local argv = vim.list_extend({ name }, args or {})
     if user_commands and user_commands[name] then
-      return dispatch_parsed('command', vim.list_extend({ name }, args or {}), function(actual)
-        return run_command(actual[1], vim.list_slice(actual, 2), invocation, user_commands):and_then(function(result)
-          if result == false then
-            restore_unsent(invocation.bound and invocation.bound.session.id)
-          end
-          return result
-        end)
+      return dispatch_parsed('command', argv, function(actual)
+        return run_command(actual[1], vim.list_slice(actual, 2), invocation, user_commands):and_then(restore_if_unsent)
       end)
     end
     for _, skill in ipairs(list_skills(target.connection or state.opencode_server, target.location, target.mapping)) do
       if skill.name == name then
-        return Promise.wrap(skill_command(skill, invocation, run_skill).fn(args)):await()
+        return dispatch_parsed('skill', argv, run_skill and function(actual)
+          local selected = actual[1] == skill.name and skill or actual[1]
+          return Promise.wrap(run_skill(selected, table.concat(actual, ' ', 2), invocation)):and_then(restore_if_unsent)
+        end)
       end
     end
     vim.notify('Unknown command: ' .. cmd, vim.log.levels.WARN)

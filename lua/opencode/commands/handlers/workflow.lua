@@ -361,14 +361,12 @@ M.actions.submit_input_prompt = Promise.async(function()
 
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
   if input_content:match('^' .. key) then
-    return require('opencode.commands.slash').execute_input(input_content, function(skill, prompt, invocation)
-      return M.actions.run_skill(skill, prompt, invocation):and_then(function(result)
-        if result == false then
-          restore_unsent(invocation.bound and invocation.bound.session.id)
-        end
-        return result
-      end)
-    end, restore_unsent, M.actions.run_user_command)
+    return require('opencode.commands.slash').execute_input(
+      input_content,
+      M.actions.run_skill,
+      restore_unsent,
+      M.actions.run_user_command
+    )
   end
 
   require('opencode.services.messaging').send_message(input_content, nil, restore_unsent):catch(function(err)

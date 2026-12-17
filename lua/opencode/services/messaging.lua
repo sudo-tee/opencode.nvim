@@ -69,24 +69,21 @@ local function owns_session(tab_id, session_id)
   return owner and id(owner.active_session) == session_id
 end
 
-local function matches_binding(lease, target, location_required)
-  local fact = lease.observation:read().session
+local function bound_view(lease, target, location_required)
+  local view = lease.observation:read()
+  local fact = view.session
   return state.opencode_server == lease.connection
     and lease.connection:is_ready()
     and owns_session(target.tab_id, lease.session.id)
     and fact
     and fact.id == lease.session.id
-    and (
-      (fact.location and fact.location.directory == target.server_directory)
-      or (not fact.location and not location_required)
-    )
+    and ((fact.location and fact.location.directory == target.server_directory) or (not fact.location and not location_required))
+    and view
 end
 
 local function can_submit(lease, target, location_required)
-  local view = lease.observation:read()
-  return matches_binding(lease, target, location_required)
-    and view.sync.session.state == 'current'
-    and not (view.session.parentID and config.child_readonly)
+  local view = bound_view(lease, target, location_required)
+  return view and view.sync.session.state == 'current' and not (view.session.parentID and config.child_readonly)
 end
 
 local function owns_target(target)
@@ -110,7 +107,10 @@ local function submit_message(lease, target, input, prompt)
   end
   -- Later captures of these attachments are spent too, even if the user reattaches the same value.
   for i = 2, #input.order do
-    context.ChatContext.subtract_attachments(input.order[i], input.context)
+    local later = input.order[i].context
+    if later then
+      context.ChatContext.subtract_attachments(later, input.context)
+    end
   end
   consume_sent_attachments(tab_id, input.context)
   local admitted = false
@@ -176,7 +176,7 @@ function M.capture_submission(opts)
     return target.session ~= nil and comment.session_id == target.session.id
   end, submission_context.review_comments or {})
   local capture = context.ChatContext.capture_message(submission_context, explicit_context, nil, target)
-  -- Only the unmigrated context switches persist after a command invocation.
+  -- Provider overrides apply to this submission only.
   explicit_context.providers = nil
   send_opts.context = explicit_context
   return {
@@ -203,9 +203,10 @@ local with_turn = Promise.async(function(input, action)
       untabbed_turns[key] = order
     end
   end
-  local before, done = order.tail, Promise.new()
-  order[#order + 1], input.order = input.context, order
-  input.before, order.tail = before, done
+  local last, done = order[#order], Promise.new()
+  local before = last and last.done
+  input.order, input.before = order, before
+  order[#order + 1] = { context = input.context, done = done }
   local function release()
     if done:is_resolved() then
       return
@@ -213,11 +214,8 @@ local with_turn = Promise.async(function(input, action)
     local previous = before and before:await()
     table.remove(order, 1)
     done:resolve(input.bound or previous)
-    if order.tail == done then
-      order.tail = nil
-      if not tab and untabbed_turns[key] == order then
-        untabbed_turns[key] = nil
-      end
+    if #order == 0 and not tab and untabbed_turns[key] == order then
+      untabbed_turns[key] = nil
     end
   end
   input.release = release
@@ -257,19 +255,17 @@ local function ordered_target(input)
     and (captured.tab_id == earlier.tab_id or captured.tab_id == earlier.restored_from)
   then
     input.bound = earlier
-    local restored = earlier.restored_from and earlier.restored_from == captured.tab_id
-    if not restored and not vim.deep_equal(captured.location, earlier.location) then
+    if earlier.restored_from and earlier.restored_from == captured.tab_id then
+      return vim.tbl_extend('force', earlier, { mapping = captured.mapping })
+    end
+    if not vim.deep_equal(captured.location, earlier.location) then
       return nil
     end
-    return {
-      restored_from = restored and earlier.restored_from or nil,
-      tab_id = earlier.tab_id,
-      session = earlier.session,
-      location = restored and earlier.location or captured.location,
-      server_directory = restored and earlier.server_directory or captured.server_directory,
-      connection = captured.connection or earlier.connection,
-      mapping = captured.mapping,
-    }
+    return vim.tbl_extend(
+      'force',
+      captured,
+      { tab_id = earlier.tab_id, session = earlier.session, connection = earlier.connection }
+    )
   end
   return captured
 end
@@ -290,10 +286,7 @@ function M.with_command(invocation, action)
     end)
   end
   local target = state.session.submission_target()
-  return with_turn(
-    { source = target, target = target, context = {}, selected = agent_model.capture_selection(state) },
-    run
-  )
+  return with_turn({ source = target, target = target, selected = agent_model.capture_selection(state) }, run)
 end
 
 local function acquire(input, target)
@@ -311,8 +304,7 @@ local function acquire(input, target)
   return lease
 end
 
-local function run_submission(input, prompt, skill, opened)
-  local captured = input.opts.new_session and input.target or ordered_target(input)
+local function run_submission(input, captured, prompt, skill, opened)
   if not captured then
     return not_sent()
   end
@@ -459,10 +451,13 @@ local function run_submission(input, prompt, skill, opened)
   return result
 end
 
-function M.send_message(prompt, opts, restore_unsent)
-  return M.with_submission(opts, function(input)
-    if opts and opts.new_session ~= nil then
-      local source = ordered_target(input)
+function M.send_message(prompt, options, restore_unsent)
+  return M.with_submission(options, function(input)
+    local opts = input.opts
+    local source = ordered_target(input)
+    local open_panel = opts.new_session ~= nil
+    local opened
+    if open_panel then
       if not source then
         return not_sent()
       end
@@ -480,23 +475,21 @@ function M.send_message(prompt, opts, restore_unsent)
         return not_sent()
       end
       if
-        source.tab_id ~= active.tab_id
-        or id(source.session) ~= id(active.session)
-        or not vim.deep_equal(source.location, active.location)
+        source.tab_id == active.tab_id
+        and id(source.session) == id(active.session)
+        and vim.deep_equal(source.location, active.location)
       then
-        if not opts.new_session and source.tab_id then
-          return run_submission(input, prompt)
+        opened = session_runtime.open_target(opts, input.target, source):await()
+        if not opened then
+          return false
         end
+      elseif opts.new_session or not source.tab_id then
         return not_sent()
       end
-      local opened = session_runtime.open_target(opts, input.target, source):await()
-      if not opened then
-        return false
-      end
-      return run_submission(input, prompt, nil, opened)
     end
-    local result = run_submission(input, prompt)
-    if result == false and restore_unsent then
+    local captured = opts.new_session and input.target or source
+    local result = run_submission(input, captured, prompt, nil, opened)
+    if result == false and not open_panel and restore_unsent then
       restore_unsent(input.bound and input.bound.session.id)
     end
     return result
@@ -507,12 +500,14 @@ end
 ---@param prompt? string User instructions; omitted or empty activates the skill directly
 --- Resolves after activation or prompt completion; rejects on catalog/activation failure.
 M.run_skill = Promise.async(function(skill, prompt, invocation, opened)
-  if invocation then
-    return run_submission(invocation, prompt or '', skill, opened)
+  local function run(input)
+    local captured = input.opts.new_session and input.target or ordered_target(input)
+    return run_submission(input, captured, prompt or '', skill, invocation and opened)
   end
-  return M.with_submission(nil, function(input)
-    return run_submission(input, prompt or '', skill)
-  end):await()
+  if invocation then
+    return run(invocation)
+  end
+  return M.with_submission(nil, run):await()
 end)
 
 ---Send a catalog-resolved user command, materializing a draft only when executing it.
@@ -531,7 +526,7 @@ M.send_user_command = Promise.async(
     if not lease then
       return false
     end
-    if not matches_binding(lease, target, false) then
+    if not bound_view(lease, target) then
       lease.release()
       return not_sent()
     end
@@ -547,7 +542,7 @@ M.send_user_command = Promise.async(
         -- V2 may await agent/model updates before issuing the command POST.
         return connection.operations
           .send_command(connection, session_id, target.location, input, function()
-            if not matches_binding(lease, target, false) then
+            if not bound_view(lease, target) then
               return not_sent()
             end
             invocation.release()

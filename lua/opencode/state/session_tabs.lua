@@ -3,8 +3,7 @@ local log = require('opencode.log')
 local renderer_context = require('opencode.ui.renderer.ctx')
 
 ---@class OpencodeSubmissionOrder
----@field [integer] OpencodeContext Captured submissions, in admission order.
----@field tail? Promise<OpencodeSubmissionTarget?>
+---@field [integer] {context?:OpencodeContext, done:Promise<OpencodeSubmissionTarget?>}
 ---@field session_id? string
 ---@field connection? OpencodeServer
 

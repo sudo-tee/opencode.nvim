@@ -86,6 +86,22 @@ describe('opencode.recipes', function()
     assert.equal(user_hook, merged.hooks.on_done_thinking)
   end)
 
+  it('normalizes each context configuration before applying recipe and user precedence', function()
+    local function legacy(enabled)
+      return { git_diff = { enabled = enabled } }
+    end
+    local function canonical(enabled)
+      return { providers = { git_diff = { enabled = enabled } } }
+    end
+    for _, value in ipairs({ true, false }) do
+      local opts =
+        { recipes = { { opts = { context = canonical(not value) } }, { opts = { context = legacy(value) } } } }
+      assert.equals(value, recipes.resolve(opts).context.providers.git_diff.enabled)
+      opts.context = legacy(not value)
+      assert.equals(not value, recipes.resolve(opts).context.providers.git_diff.enabled)
+    end
+  end)
+
   it('does not mutate user options or recipe defaults', function()
     local recipe = { opts = { ui = { window_width = 0.4, input = { min_height = 4 } } } }
     local opts = { recipes = { recipe }, ui = { input = { min_height = 6 } } }

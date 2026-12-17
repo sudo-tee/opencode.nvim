@@ -70,7 +70,7 @@
 ---@field diff_session fun(connection: OpencodeV2Connection, session_id: string, from?: string, to?: string, reverse_path_map?: OpencodeV2PathMap): Promise<OpencodeV2FileDiff[]>
 ---@field set_session_agent fun(connection: OpencodeV2Connection, session_id: string, agent: string): Promise<boolean>
 ---@field set_session_model fun(connection: OpencodeV2Connection, session_id: string, model: OpencodeV2ModelInput): Promise<boolean>
----@field send_command fun(connection: OpencodeV2Connection, session_id: string, location: OpencodeLocation?, input: OpencodeV2CommandInput): Promise<boolean>
+---@field send_command fun(connection: OpencodeV2Connection, session_id: string, location: OpencodeLocation?, input: OpencodeV2CommandInput, dispatch?:fun():boolean): Promise<boolean>
 ---@field submit fun(connection: OpencodeV2Connection, session_id: string, input: OpencodeV2SubmitInput, path_map?: OpencodeV2PathMap, reverse_path_map?: OpencodeV2PathMap): Promise<OpencodeV2Admission>
 ---@field interrupt fun(connection: OpencodeV2Connection, session_id: string): Promise<boolean>
 ---@field activate_skill fun(connection: OpencodeV2Connection, session_id: string, skill_id: string): Promise<boolean>
@@ -228,7 +228,7 @@
 
 ---@class OpencodeV2ContextInput
 ---@field text string
----@field source {kind: 'selection'|'diagnostics'|'cursor'|'buffer'|'git_diff', file_name?: string, range?: string}
+---@field source {kind: 'provider'|'selection'|'review_comment'|'diagnostics'|'cursor'|'buffer'|'git_diff', file_name?: string, range?: string}
 
 ---@class OpencodeV2FileInput
 ---@field media_type string

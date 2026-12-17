@@ -475,7 +475,10 @@ describe('V2 protocol operations', function()
       .submit(connection, 'ses-1', {
         id = 'msg_client',
         text = 'hello @main.lua',
-        context = { { text = 'selected', source = { kind = 'selection', file_name = 'main.lua', range = '1-2' } } },
+        context = {
+          { text = 'selected', source = { kind = 'selection', file_name = 'main.lua', range = '1-2' } },
+          { text = '```\nexcerpt\n```\n\nComment:\nwhy?', source = { kind = 'provider', file_name = 'man:a:b' } },
+        },
         files = {
           {
             server_uri = 'file:///host/project/main.lua',
@@ -512,6 +515,10 @@ describe('V2 protocol operations', function()
         {
           uri = 'data:text/plain;base64,c2VsZWN0ZWQ=',
           name = 'editor-context:selection:main.lua:1-2',
+        },
+        {
+          uri = 'data:text/plain;base64,' .. vim.base64.encode('```\nexcerpt\n```\n\nComment:\nwhy?'),
+          name = 'editor-context:provider:man:a:b',
         },
         {
           uri = 'file:///server/project/main.lua',

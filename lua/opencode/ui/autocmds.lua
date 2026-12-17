@@ -286,6 +286,7 @@ function M.setup_resize_handler(windows)
         return
       end
       require('opencode.ui.topbar').render()
+      require('opencode.ui.context_bar').render(windows)
       require('opencode.ui.footer').update_window(windows)
       input_window.update_dimensions(windows)
       output_window.update_dimensions(windows)

@@ -1,5 +1,6 @@
 local store = require('opencode.state.store')
 local session_tabs = require('opencode.state.session_tabs')
+local util = require('opencode.util')
 
 ---@class OpencodeSessionStateMutations
 local M = {}
@@ -8,7 +9,7 @@ local M = {}
 ---A session never migrates between tabs: activating a session someone else owns
 ---activates that owner instead.
 ---@param session OpencodeSession|nil
-local function bind_active_tab(session)
+local function bind_active_tab(session, mapping)
   local runtime = session_tabs.current()
   if not runtime then
     return
@@ -18,11 +19,11 @@ local function bind_active_tab(session)
     session_tabs.activate(owner)
     return
   end
-  session_tabs.set_session(runtime, session)
+  session_tabs.set_session(runtime, session, mapping)
 end
 
 ---@param session OpencodeSession|nil
-function M.set_active(session)
+function M.set_active(session, mapping)
   local ref
   if session then
     if type(session.id) ~= 'string' or session.id == '' then
@@ -44,7 +45,7 @@ function M.set_active(session)
     end
   end
 
-  bind_active_tab(ref)
+  bind_active_tab(ref, mapping)
   local result = store.batch(function()
     store.set('restore_points', {})
     store.set('last_sent_context', nil)
@@ -68,6 +69,11 @@ function M.update_active_metadata(session)
   if location == nil and type(session.directory) == 'string' then
     location = { directory = session.directory }
   end
+  local tab = session_tabs.current()
+  if location and tab then
+    tab.mapping = tab.mapping or util.capture_path_map()
+    location = { directory = tab.mapping.to_host(location.directory) }
+  end
   local updated = { id = active.id, location = vim.deepcopy(location or active.location), title = session.title }
   if vim.deep_equal(active, updated) then
     return active
@@ -86,7 +92,42 @@ function M.active_observation()
   if not ref or not connection or not connection:is_ready() then
     return nil
   end
+  return M.observe(connection, ref, session_tabs.current())
+end
+
+function M.observe(connection, ref, tab)
+  if ref.location and tab and tab.mapping then
+    return connection:observe({ id = ref.id, location = { directory = tab.mapping.to_server(ref.location.directory) } })
+  end
   return connection:observe(ref)
+end
+
+---@param new_session? boolean
+---@return OpencodeSubmissionTarget
+function M.submission_target(new_session)
+  local target = { tab_id = store.get('active_session_tab'), connection = store.get('opencode_server') }
+  local tab = session_tabs.current()
+  target.mapping = not new_session and tab and tab.mapping or util.capture_path_map()
+  if new_session or (not target.tab_id and not store.get('active_session')) then
+    target.location = { directory = vim.fn.getcwd() }
+  else
+    target.session = store.get('active_session')
+    local observation = M.active_observation()
+    local fact = observation and observation:read().session
+    if tab and target.session then
+      tab.mapping = target.mapping
+    end
+    local windows = store.get('windows')
+    local buf = vim.api.nvim_get_current_buf()
+    local in_panel = windows and (buf == windows.input_buf or buf == windows.output_buf)
+    target.server_directory = fact and fact.location and fact.location.directory
+    target.location = (target.server_directory and { directory = target.mapping.to_host(target.server_directory) })
+      or (target.session and target.session.location)
+      or { directory = (tab and tab.bound_directory) or (in_panel and store.get('current_cwd')) or vim.fn.getcwd() }
+  end
+  target.location = vim.deepcopy(target.location)
+  target.server_directory = target.server_directory or target.mapping.to_server(target.location.directory)
+  return target
 end
 
 function M.clear_active()

@@ -910,6 +910,7 @@ describe('V1 protocol Observation runtime', function()
       text = '中😀@review @file',
       context = {
         { text = 'buffer text', source = { kind = 'buffer', file_name = 'draft.lua' } },
+        { text = '```\nexcerpt\n```\n\nComment:\nwhy?', source = { kind = 'provider', file_name = 'man:a:b' } },
       },
       files = {
         { bytes = 'raw', media_type = 'text/plain', name = 'note.txt' },
@@ -933,14 +934,20 @@ describe('V1 protocol Observation runtime', function()
     assert.equals('high', input.variant)
     assert.equals('be precise', input.system)
     assert.same({ context_type = 'file-content', filename = 'draft.lua' }, input.parts[1].metadata)
-    assert.equals('data:text/plain;base64,' .. vim.base64.encode('raw'), input.parts[2].url)
+    assert.same({
+      type = 'text',
+      text = '```\nexcerpt\n```\n\nComment:\nwhy?',
+      synthetic = true,
+      metadata = { context_type = 'provider', filename = 'man:a:b' },
+    }, input.parts[2])
+    assert.equals('data:text/plain;base64,' .. vim.base64.encode('raw'), input.parts[3].url)
     assert.same({
       type = 'file',
       path = '/server/project/main file.lua',
       text = { value = '@file', start = 11, ['end'] = 16 },
-    }, input.parts[3].source)
-    assert.same({ value = '@review', start = 3, ['end'] = 10 }, input.parts[4].source)
-    assert.same({ type = 'text', text = '中😀@review @file' }, input.parts[5])
+    }, input.parts[4].source)
+    assert.same({ value = '@review', start = 3, ['end'] = 10 }, input.parts[5].source)
+    assert.same({ type = 'text', text = '中😀@review @file' }, input.parts[6])
 
     server.submits[1].request:resolve(response('ses-wire', 'msg-user', input.messageID, 'user', 2, 'stop'))
     assert.equals('accepted', result:wait().kind)

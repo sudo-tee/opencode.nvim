@@ -44,9 +44,9 @@ end
 ---@param command_name string
 ---@param args string[]|nil
 ---@return any
-local function dispatch_parsed(command_name, args)
+local function dispatch_parsed(command_name, args, execute)
   local parsed = commands.build_parsed_intent(command_name, args or {})
-  return commands.execute_parsed_intent(parsed)
+  return commands.execute_parsed_intent(parsed, execute)
 end
 
 ---@param slash_cmd string
@@ -101,42 +101,23 @@ local function custom_command(slash_cmd, def)
   }
 end
 
-local function user_command(name, def)
+local function catalog_command(command, name, description)
   return {
     slash_cmd = '/' .. name,
-    desc = def.description or 'User command',
+    desc = description,
     args = true,
     fn = function(args)
-      return dispatch_parsed('command', vim.list_extend({ name }, args or {}))
+      return dispatch_parsed(command, vim.list_extend({ name }, args or {}))
     end,
   }
 end
 
-local function list_skills(connection, location)
+local function list_skills(connection, location, mapping)
   local ok, skills = pcall(function()
-    local util = require('opencode.util')
-    return connection.operations
-      .list_skills(connection, location, util.apply_path_map, util.apply_reverse_path_map)
-      :await()
+    mapping = mapping or require('opencode.util').capture_path_map()
+    return connection.operations.list_skills(connection, location, mapping.to_server, mapping.to_host):await()
   end)
   return ok and skills or {}
-end
-
-local function skill_command(skill, invocation, run_skill)
-  return {
-    slash_cmd = '/' .. skill.name,
-    desc = skill.description or 'Skill',
-    args = true,
-    fn = function(args)
-      local parsed = commands.build_parsed_intent('skill', vim.list_extend({ skill.name }, args or {}))
-      if not run_skill then
-        return commands.execute_parsed_intent(parsed)
-      end
-      return commands.execute_parsed_intent(parsed, function(actual)
-        return run_skill(actual[1] == skill.name and skill or actual[1], table.concat(actual, ' ', 2), invocation)
-      end)
-    end,
-  }
 end
 
 M.get_commands = Promise.async(function()
@@ -161,23 +142,21 @@ M.get_commands = Promise.async(function()
   if user_commands then
     for name, def in pairs(user_commands) do
       if not custom_commands[name] then
-        table.insert(result, user_command(name, def))
+        table.insert(result, catalog_command('command', name, def.description or 'User command'))
       end
     end
   end
 
   for _, skill in ipairs(list_skills(connection or state.opencode_server, { directory = directory })) do
     if not custom_commands[skill.name] then
-      table.insert(result, skill_command(skill))
+      table.insert(result, catalog_command('skill', skill.name, skill.description or 'Skill'))
     end
   end
   return result
 end)
 
 ---@param command string
----@return OpencodeSlashCommand|nil
----@return string[]|nil
-function M.resolve_input(command, run_skill)
+function M.execute_input(command, run_skill, restore_unsent, run_command)
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
 
   local cmd = command:sub(2):match('^%s*(.-)%s*$')
@@ -188,28 +167,41 @@ function M.resolve_input(command, run_skill)
   local args = #parts > 1 and vim.list_slice(parts, 2) or nil
   local name = parts[1]
   local slash_name = key .. name
-  local local_def = builtin_slash_command_definitions[slash_name]
-  if local_def then
-    return to_runtime_slash_command(slash_name, local_def), args
-  end
-  local custom = slash_registry.list()[name]
-  if custom then
-    return custom_command(slash_name, custom), args
+  if builtin_slash_command_definitions[slash_name] or slash_registry.list()[name] then
+    return M.execute_builtin(slash_name, args)
   end
   local state = require('opencode.state')
-  local directory = state.current_cwd or vim.fn.getcwd()
-  local invocation = require('opencode.services.messaging').capture_submission()
-  local user_commands = config_file.get_user_commands(directory):await()
-  if user_commands and user_commands[name] then
-    return user_command(name, user_commands[name]), args
-  end
-  local target = invocation.target
-  for _, skill in ipairs(list_skills(target.connection or state.opencode_server, target.location)) do
-    if skill.name == name then
-      return skill_command(skill, invocation, run_skill), args
+  return require('opencode.services.messaging').with_submission(nil, function(invocation)
+    local target = invocation.target
+    local ok, user_commands = pcall(function()
+      return config_file.get_user_commands(target.location.directory, target.connection, target.mapping):await()
+    end)
+    if not ok then
+      restore_unsent()
+      error(user_commands, 0)
     end
-  end
-  vim.notify('Unknown command: ' .. cmd, vim.log.levels.WARN)
+    local function restore_if_unsent(result)
+      if result == false and restore_unsent then
+        restore_unsent(invocation.bound and invocation.bound.session.id)
+      end
+      return result
+    end
+    local argv = vim.list_extend({ name }, args or {})
+    if user_commands and user_commands[name] then
+      return dispatch_parsed('command', argv, function(actual)
+        return run_command(actual[1], vim.list_slice(actual, 2), invocation, user_commands):and_then(restore_if_unsent)
+      end)
+    end
+    for _, skill in ipairs(list_skills(target.connection or state.opencode_server, target.location, target.mapping)) do
+      if skill.name == name then
+        return dispatch_parsed('skill', argv, run_skill and function(actual)
+          local selected = actual[1] == skill.name and skill or actual[1]
+          return Promise.wrap(run_skill(selected, table.concat(actual, ' ', 2), invocation)):and_then(restore_if_unsent)
+        end)
+      end
+    end
+    vim.notify('Unknown command: ' .. cmd, vim.log.levels.WARN)
+  end)
 end
 
 return M

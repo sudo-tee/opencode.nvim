@@ -436,6 +436,32 @@ describe('session tab persistence', function()
     assert.same({ 'Draft during startup' }, state.input_content)
   end)
 
+  it('retains the original draft when an attachment is added while looking up the saved session', function()
+    save_tabs()
+    local original_layout = vim.json.decode(table.concat(vim.fn.readfile(snapshot_path()), '\n'))
+    restart()
+    local ctx = require('opencode.context')
+    local saved = ctx.snapshot()
+    local draft = tabs.current()
+    local lookup = Promise.new()
+    connection.operations.get_session = function(_, id, location)
+      return lookup:and_then(function()
+        return { id = id, location = location }
+      end)
+    end
+    local restoring = service.restore(false)
+    local path = vim.fn.getcwd() .. '/Makefile'
+    ctx.add_file(path)
+    lookup:resolve(true)
+    restoring:wait()
+    assert.same(draft, tabs.current())
+    assert.is_nil(draft.active_session)
+    assert.same({ path }, ctx.get_context().mentioned_files)
+    assert.is_true(service.save())
+    assert.same(original_layout, vim.json.decode(table.concat(vim.fn.readfile(snapshot_path()), '\n')))
+    ctx.restore(saved)
+  end)
+
   it('does not resurrect tabs after all tabs were explicitly closed', function()
     save_tabs()
     for _, runtime in ipairs(tabs.list()) do

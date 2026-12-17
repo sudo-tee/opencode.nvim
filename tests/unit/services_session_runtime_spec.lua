@@ -396,13 +396,13 @@ describe('opencode.services.session_runtime', function()
         state.ui.clear_display_route()
         local restore = stub(ui, 'restore_hidden_windows').returns(case.restored)
         local clear_hidden = stub(state.ui, 'clear_hidden_window_state')
-        local guard = stub(session_runtime, 'is_prompting_allowed').returns(true)
+        local guard = stub(require('opencode.context'), 'check_prompt_guard').returns(true)
         local ok, err = pcall(function()
           session_runtime.open({ focus = 'input', start_insert = true, open_action = case.action }):wait()
           assert.stub(ui.create_windows).was_called(case.created and 1 or 0)
           assert.stub(restore).was_called(case.action == 'restore_hidden' and 1 or 0)
           assert.stub(clear_hidden).was_called(case.restored == false and 1 or 0)
-          assert.stub(guard).was_called(case.restore_position and 1 or 0)
+          assert.stub(guard).was_not_called()
           assert.stub(ui.focus_input).was_called_with({
             restore_position = case.restore_position,
             start_insert = true,

@@ -2,8 +2,16 @@ local store = require('opencode.state.store')
 local log = require('opencode.log')
 local renderer_context = require('opencode.ui.renderer.ctx')
 
+---@class OpencodeSubmissionOrder
+---@field [integer] {context?:OpencodeContext, done:Promise<OpencodeSubmissionTarget?>}
+---@field session_id? string
+---@field connection? OpencodeServer
+
 ---@class OpencodeSessionTabRuntime
 ---@field _draft_release? fun() Cancel pending server-session materialization when the tab closes.
+---@field prompt_denied? boolean Result of the last file guard on this tab.
+---@field mapping? OpencodePathMapping Mapping of the bound session, independent of the foreground cwd.
+---@field submission_order? OpencodeSubmissionOrder
 ---@field id string Logical panel-tab identifier
 ---@field group string Owning project/server group
 ---@field active_session OpencodeSession|nil
@@ -574,6 +582,51 @@ function M.update_model_state(tab_id, update)
   end
 end
 
+-- Before the first panel, active sessions can change independently. The empty key is the unbound draft.
+---@type table<string, OpencodeSubmissionOrder>
+local unmounted = {}
+
+local function register(runtime, key)
+  if key then
+    runtime.submission_order, unmounted[key] = unmounted[key], nil
+  end
+  runtimes[runtime.id] = runtime
+end
+
+local function mount_current(preserve_ui)
+  local runtime = runtime_from_current(new_id(), preserve_ui)
+  register(runtime, runtime.active_session and runtime.active_session.id or '')
+  renderer_context.select(runtime.renderer_context)
+  store.set('active_session_tab', runtime.id)
+  verify_unique_session_tabs('mount_current')
+  return runtime
+end
+
+---@param source OpencodeSubmissionTarget
+---@return OpencodeSubmissionOrder
+function M.submission_order(source)
+  local session_id = source.session and source.session.id
+  local tab = source.tab_id and runtimes[source.tab_id]
+  local key = session_id or ''
+  local order = tab and tab.submission_order or (not tab and unmounted[key])
+  if not order or (order.connection and order.connection ~= source.connection) then
+    order = { session_id = session_id, connection = source.connection }
+    if tab then
+      tab.submission_order = order
+    else
+      unmounted[key] = order
+    end
+  end
+  return order
+end
+
+function M.release_order(source, order)
+  local key = source.session and source.session.id or ''
+  if #order == 0 and unmounted[key] == order then
+    unmounted[key] = nil
+  end
+end
+
 ---@return OpencodeSessionTabRuntime
 function M.ensure_current()
   local id = store.get('active_session_tab')
@@ -590,13 +643,7 @@ function M.ensure_current()
     return existing
   end
 
-  id = new_id()
-  local runtime = runtime_from_current(id, false)
-  runtimes[id] = runtime
-  renderer_context.select(runtime.renderer_context)
-  store.set('active_session_tab', id)
-  verify_unique_session_tabs('ensure_current')
-  return runtime
+  return mount_current(false)
 end
 
 ---@param runtime OpencodeSessionTabRuntime
@@ -629,7 +676,7 @@ end
 
 ---@param session OpencodeSession|nil
 ---@return OpencodeSessionTabRuntime
-function M.create(session)
+function M.create(session, mapping)
   if session and session.id then
     local existing = M.owner_of(session.id)
     if existing then
@@ -640,6 +687,9 @@ function M.create(session)
 
   local runtime = runtime_from_current(new_id(), false)
   runtime.active_session = normalize_session(session)
+  if runtime.active_session and runtime.active_session.location then
+    runtime.mapping = mapping or require('opencode.util').capture_path_map()
+  end
   runtime.messages = nil
   runtime.current_message = nil
   runtime.pending_permissions = {}
@@ -650,15 +700,34 @@ function M.create(session)
   runtime.user_message_count = {}
   runtime.cost = 0
   runtime.tokens_count = 0
-  runtimes[runtime.id] = runtime
+  register(runtime, session and session.id)
   notify_change()
   verify_unique_session_tabs('create')
   return runtime
 end
 
 ---@param runtime OpencodeSessionTabRuntime
+---@param session OpencodeSession?
+---@param connection OpencodeServer
+---@param source? OpencodeSessionTabRuntime Replaced placeholder when restoring a saved tab.
+function M.continue_submissions(runtime, session, connection, source)
+  local order = (source or runtime).submission_order
+  if order then
+    order.session_id, order.connection = session and session.id, connection
+    runtime.submission_order = order
+  end
+end
+
+---@param runtime OpencodeSessionTabRuntime
 ---@param session OpencodeSession|nil
-function M.set_session(runtime, session)
+function M.set_session(runtime, session, mapping)
+  if (runtime.active_session and runtime.active_session.id) ~= (session and session.id) then
+    runtime.prompt_denied = nil
+    runtime.mapping = session and (mapping or (session.location and require('opencode.util').capture_path_map()))
+    if runtime.submission_order and runtime.submission_order.session_id ~= (session and session.id) then
+      runtime.submission_order = nil
+    end
+  end
   runtime.active_session = normalize_session(session)
   verify_unique_session_tabs('set_session')
   notify_change()
@@ -684,6 +753,7 @@ end
 
 ---Reset the in-memory tab registry. Intended for teardown and tests.
 function M.reset()
+  unmounted = {}
   for _, runtime in pairs(runtimes) do
     runtime.renderer_context:close()
   end
@@ -702,11 +772,7 @@ function M.setup()
   end
   setup_done = true
 
-  local runtime = runtime_from_current(new_id(), true)
-  runtimes[runtime.id] = runtime
-  renderer_context.select(runtime.renderer_context)
-  store.set('active_session_tab', runtime.id)
-  verify_unique_session_tabs('setup')
+  mount_current(true)
 end
 
 return M

@@ -1,7 +1,6 @@
 local util = require('opencode.util')
 local config = require('opencode.config')
 local state = require('opencode.state')
-local Promise = require('opencode.promise')
 
 local ChatContext = require('opencode.context.chat_context')
 local QuickChatContext = require('opencode.context.quick_chat_context')
@@ -14,20 +13,8 @@ local toggleable_context_keys = {
   current_file = true,
   selection = true,
   review_comments = true,
-  diagnostics = true,
-  cursor_data = true,
   buffer = true,
-  git_diff = true,
 }
-
----@param context_key OpencodeToggleableContextKey
----@return table
-local function ensure_context_state(context_key)
-  local defaults = vim.tbl_get(config, 'context', context_key) or {}
-  return state.context.update_current_context_config(function(current_config)
-    current_config[context_key] = vim.tbl_deep_extend('force', {}, defaults, current_config[context_key] or {})
-  end)[context_key]
-end
 
 M.ChatContext = ChatContext
 M.QuickChatContext = QuickChatContext
@@ -37,21 +24,22 @@ function M.get_context()
   return ChatContext.context
 end
 
----Submissions pass their frozen candidates; panel checks use the displayed context.
----@param candidates? {path:string}[]
+---@param candidates {path:string,normalized:string}[]
 ---@return boolean allowed
 ---@return string? reason
 function M.check_prompt_guard(candidates)
   if not config.prompt_guard then
     return true
   end
-  local files = candidates or ChatContext.file_candidates(M.get_context())
-  return util.check_prompt_allowed(
-    config.prompt_guard,
-    vim.tbl_map(function(file)
-      return file.path
-    end, files)
-  )
+  local paths, seen = {}, {}
+  for _, file in ipairs(candidates) do
+    for _, path in ipairs({ file.path, file.normalized }) do
+      if not seen[path] then
+        paths[#paths + 1], seen[path] = path, true
+      end
+    end
+  end
+  return util.check_prompt_allowed(config.prompt_guard, paths)
 end
 
 ---@return OpencodeContext
@@ -67,24 +55,10 @@ function M.restore(snapshot)
     review_comments = {},
     mentioned_subagents = {},
     current_file = nil,
-    cursor_data = nil,
-    linter_errors = nil,
   })
   state.context.set_context_updated_at(vim.uv.now())
 end
 
---- Formats context for main chat interface (new simplified API)
----@param prompt string The user's instruction/prompt
----@param context_config? OpencodeContextConfig Optional context config
----@param opts? { range?: { start: integer, stop: integer } }
----@return table result { parts: table[] }
-M.format_chat_message = function(prompt, context_config, opts)
-  opts = opts or {}
-  opts.context_config = context_config
-  return ChatContext.format_message(prompt, opts)
-end
-
---- Formats context for quick chat interface (new simplified API)
 ---@param prompt string The user's instruction/prompt
 ---@param context_config? OpencodeContextConfig Optional context config
 ---@param opts? { range?: { start: integer, stop: integer } }
@@ -95,13 +69,11 @@ M.format_quick_chat_message = function(prompt, context_config, opts)
   return QuickChatContext.format_message(prompt, opts)
 end
 
-function M.get_current_buf()
-  return BaseContext.get_current_buf()
-end
-
-function M.is_context_enabled(context_key, context_config)
-  return BaseContext.is_context_enabled(context_key, context_config)
-end
+M.get_current_buf = BaseContext.get_current_buf
+M.is_context_enabled = BaseContext.is_context_enabled
+M.get_current_file = BaseContext.get_current_file
+M.get_current_selection = BaseContext.get_current_selection
+M.new_selection = BaseContext.new_selection
 
 ---@param context_key OpencodeToggleableContextKey
 ---@param enabled boolean
@@ -111,8 +83,7 @@ function M.set_context(context_key, enabled)
     return nil
   end
 
-  local context_state = ensure_context_state(context_key)
-  context_state.enabled = enabled
+  state.context.update_current_context_config({ [context_key] = { enabled = enabled } })
 
   M.load()
 
@@ -130,39 +101,15 @@ function M.toggle_context(context_key)
   return M.set_context(context_key, enabled)
 end
 
-function M.get_diagnostics(buf, context_config, range)
-  return BaseContext.get_diagnostics(buf, context_config, range)
-end
-
-function M.get_current_file(buf, context_config)
-  return BaseContext.get_current_file(buf, context_config)
-end
-
-function M.get_current_cursor_data(buf, win, context_config)
-  return BaseContext.get_current_cursor_data(buf, win, context_config)
-end
-
-function M.get_current_selection(context_config)
-  return BaseContext.get_current_selection(context_config)
-end
-
-function M.new_selection(file, content, lines)
-  return BaseContext.new_selection(file, content, lines)
-end
-
--- Delegate global state management to ChatContext
-function M.add_selection(selection)
-  ChatContext.add_selection(selection)
-end
-
-function M.remove_selection(selection)
-  ChatContext.remove_selection(selection)
-end
-
-function M.clear_selections()
-  ChatContext.clear_selections()
-end
-
+M.add_selection = ChatContext.add_selection
+M.remove_selection = ChatContext.remove_selection
+M.clear_selections = ChatContext.clear_selections
+M.clear_files = ChatContext.clear_files
+M.add_subagent = ChatContext.add_subagent
+M.remove_subagent = ChatContext.remove_subagent
+M.clear_subagents = ChatContext.clear_subagents
+M.consume_attachments = ChatContext.consume_attachments
+M.load = ChatContext.load
 M.add_review_comment = ChatContext.add_review_comment
 M.update_review_comment = ChatContext.update_review_comment
 M.remove_review_comment = ChatContext.remove_review_comment
@@ -274,57 +221,9 @@ function M.remove_file(file)
   ChatContext.remove_file(file)
 end
 
-function M.clear_files()
-  ChatContext.clear_files()
-end
-
-function M.add_subagent(subagent)
-  ChatContext.add_subagent(subagent)
-end
-
-function M.remove_subagent(subagent)
-  ChatContext.remove_subagent(subagent)
-end
-
-function M.clear_subagents()
-  ChatContext.clear_subagents()
-end
-
 function M.unload_attachments()
   ChatContext.unload_attachments()
 end
-
----@param sent OpencodeContext
----@param target? OpencodeContext
-function M.consume_attachments(sent, target)
-  ChatContext.consume_attachments(sent, target)
-end
-
-function M.load()
-  ChatContext.load()
-end
-
--- Context creation with delta logic (delegates to ChatContext)
----@param payloads OpencodeAutomaticContextPayload[]
----@param previous_context? OpencodeContext
----@param submission_context? OpencodeContext
----@return table[]
-function M.delta_context(payloads, previous_context, submission_context)
-  return ChatContext.delta_context(payloads, previous_context, submission_context)
-end
-
----@param prompt string
----@param opts? OpencodeContextConfig|nil
----@param tracking? { previous_context?: OpencodeContext, submission_context?: OpencodeContext }
----@return table
-M.format_message = Promise.async(function(prompt, opts, tracking)
-  tracking = tracking or {}
-  return ChatContext.format_message(prompt, {
-    context_config = opts,
-    previous_context = tracking.previous_context,
-    submission_context = tracking.submission_context,
-  }):await()
-end)
 
 ---@param text string
 ---@param context_type string|nil
@@ -428,18 +327,6 @@ function M.setup()
       local buf = args.buf
       local curr_buf = state.current_code_buf or vim.api.nvim_get_current_buf()
       if buf == curr_buf and util.is_buf_a_file(buf) then
-        debounced_load()
-      end
-    end,
-  })
-
-  vim.api.nvim_create_autocmd('DiagnosticChanged', {
-    pattern = '*',
-    group = augroup,
-    callback = function(args)
-      local buf = args.buf
-      local curr_buf = state.current_code_buf or vim.api.nvim_get_current_buf()
-      if buf == curr_buf and util.is_buf_a_file(buf) and M.is_context_enabled('diagnostics') then
         debounced_load()
       end
     end,

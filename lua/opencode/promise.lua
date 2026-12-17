@@ -12,15 +12,12 @@ local Promise = {}
 Promise.__index = Promise
 
 ---Resume waiting coroutines with result
----@generic T
 ---@param coroutines thread[]
----@param value T
----@param err any
-local function resume_coroutines(coroutines, value, err)
+local function resume_coroutines(coroutines)
   for _, co in ipairs(coroutines) do
     vim.schedule(function()
       if coroutine.status(co) == 'suspended' then
-        coroutine.resume(co, value, err)
+        coroutine.resume(co)
       end
     end)
   end
@@ -57,7 +54,7 @@ function Promise:resolve(value)
     schedule_then(callback, value)
   end
 
-  resume_coroutines(self._coroutines, value, nil)
+  resume_coroutines(self._coroutines)
   self._then_callbacks = {}
   self._catch_callbacks = {}
   self._coroutines = {}
@@ -82,7 +79,7 @@ function Promise:reject(err)
     schedule_catch(callback, err)
   end
 
-  resume_coroutines(self._coroutines, nil, err)
+  resume_coroutines(self._coroutines)
   self._then_callbacks = {}
   self._catch_callbacks = {}
   self._coroutines = {}
@@ -220,6 +217,13 @@ function Promise:finally(callback)
   return new_promise
 end
 
+local function result_of(promise)
+  if promise._rejected then
+    error(promise._error, 0)
+  end
+  return promise._value
+end
+
 --- Synchronously wait for the promise to resolve or reject
 --- This will block the main thread, so use with caution
 --- But is useful for synchronous code paths that need the result
@@ -228,29 +232,15 @@ end
 ---@param interval integer|nil Interval in milliseconds to check (default: 20)
 ---@return T
 function Promise:wait(timeout, interval)
-  if self._resolved then
-    if self._rejected then
-      error(self._error, 0)
+  if not self._resolved then
+    timeout = timeout or 5000
+    if not vim.wait(timeout, function()
+      return self._resolved
+    end, interval or 20) then
+      error('Promise timed out after ' .. timeout .. 'ms')
     end
-    return self._value
   end
-
-  timeout = timeout or 5000
-  interval = interval or 20
-
-  local success = vim.wait(timeout, function()
-    return self._resolved
-  end, interval)
-
-  if not success then
-    error('Promise timed out after ' .. timeout .. 'ms')
-  end
-
-  if self._rejected then
-    error(self._error, 0)
-  end
-
-  return self._value
+  return result_of(self)
 end
 
 -- Tries to get the value without waiting
@@ -273,37 +263,39 @@ end
 ---This function can only be called from within `coroutine.create` or `Promise.spawn` or `Promise.async`
 ---This will yield the coroutine until the promise resolves or rejects
 ---@generic T
+---@param waiters? table<thread, Promise<any>> Owner of a bounded group of waits
 ---@return T
-function Promise:await()
-  -- If already resolved, return immediately
-  local value
+function Promise:await(waiters)
   if self._resolved then
-    if self._rejected then
-      error(self._error, 0)
-    end
-    value = self._value
-    ---@cast value T
-    return value
+    return result_of(self)
   end
-
-  -- Get the current coroutine
-  local co = coroutine.running()
-  if not co then
-    error('await() can only be called from within a coroutine')
-  end
-
+  local co = assert(coroutine.running(), 'await() can only be called from within a coroutine')
   table.insert(self._coroutines, co)
-
-  -- Yield and wait for resume
-  ---@diagnostic disable-next-line: await-in-sync
-  local value, err = coroutine.yield()
-
-  if self._rejected then
-    error(err, 0)
+  if waiters then
+    waiters[co] = self
   end
 
-  ---@cast value T
-  return value
+  ---@diagnostic disable-next-line: await-in-sync
+  coroutine.yield()
+  if waiters then
+    waiters[co] = nil
+  end
+
+  return result_of(self)
+end
+
+---Release only this group's suspended readers. The producer and other readers keep running.
+---@param waiters table<thread, Promise<any>>
+function Promise.detach(waiters)
+  for co, promise in pairs(waiters) do
+    waiters[co] = nil
+    for i, reader in ipairs(promise._coroutines) do
+      if reader == co then
+        table.remove(promise._coroutines, i)
+        break
+      end
+    end
+  end
 end
 
 ---@param obj any

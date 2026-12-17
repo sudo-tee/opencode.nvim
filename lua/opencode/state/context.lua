@@ -8,8 +8,10 @@ function M.set_current_context_config(config)
   return store.set('current_context_config', config)
 end
 
-function M.update_current_context_config(mutator)
-  return store.mutate('current_context_config', mutator)
+function M.update_current_context_config(change)
+  return store.update('current_context_config', function(current)
+    return vim.tbl_deep_extend('force', {}, current or {}, change)
+  end)
 end
 
 ---@param timestamp number|nil

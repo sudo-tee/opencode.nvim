@@ -3,9 +3,10 @@ local model_state = require('opencode.model_state')
 local Promise = require('opencode.promise')
 local M = {}
 
-M._get_models = Promise.async(function()
+---@param refresh? boolean Read the catalog again instead of reusing the last one
+M._get_models = Promise.async(function(refresh)
   local config_file = require('opencode.config_file')
-  local response = config_file.get_opencode_providers():await()
+  local response = config_file.get_opencode_providers({ refresh = refresh }):await()
 
   if not response then
     return {}
@@ -72,7 +73,9 @@ M._get_models = Promise.async(function()
 end)
 
 M.select = Promise.async(function(cb)
-  local models = M._get_models():await()
+  -- A catalog read earlier for this connection can predate the server merging
+  -- this location's config, so every open asks for the current one.
+  local models = M._get_models(true):await()
   local base_picker = require('opencode.ui.base_picker')
 
   local max_provider_width, max_icon_width = 0, 0

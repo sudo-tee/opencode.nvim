@@ -125,6 +125,104 @@ describe('config_file.setup', function()
     assert.equals(3, attempts)
   end)
 
+  local function catalog_with(id)
+    return { providers = { { id = 'provider', models = { [id] = { id = id } } } }, default = {} }
+  end
+
+  it('asks the server again when the model catalog is refreshed', function()
+    Promise.spawn(function()
+      local calls = 0
+      set_operations({
+        get_model_catalog = function()
+          calls = calls + 1
+          return Promise.new():resolve(catalog_with('model-' .. calls))
+        end,
+      })
+
+      config_file.get_opencode_providers():await()
+      assert.is_not_nil(config_file.get_model_info('provider', 'model-1'))
+
+      config_file.get_opencode_providers():await()
+      assert.equals(1, calls)
+
+      config_file.get_opencode_providers({ refresh = true }):await()
+      assert.equals(2, calls)
+      assert.is_nil(config_file.get_model_info('provider', 'model-1'))
+      assert.is_not_nil(config_file.get_model_info('provider', 'model-2'))
+    end):wait()
+  end)
+
+  it('reuses the catalog read already in flight when refreshed', function()
+    Promise.spawn(function()
+      local calls = 0
+      local pending = Promise.new()
+      set_operations({
+        get_model_catalog = function()
+          calls = calls + 1
+          return pending
+        end,
+      })
+
+      local first = config_file.get_opencode_providers()
+      local refreshed = config_file.get_opencode_providers({ refresh = true })
+
+      pending:resolve(catalog_with('model'))
+      assert.is_not_nil(first:await())
+      assert.is_not_nil(refreshed:await())
+      assert.is_not_nil(config_file.get_model_info('provider', 'model'))
+      assert.equals(1, calls)
+    end):wait()
+  end)
+
+  it('keeps the refreshed catalog when the read it replaced fails', function()
+    local queued = {}
+    vim.schedule = function(fn)
+      queued[#queued + 1] = fn
+    end
+
+    local calls = 0
+    set_operations({
+      get_model_catalog = function()
+        calls = calls + 1
+        if calls == 1 then
+          return Promise.new():reject('server went away')
+        end
+        return Promise.new():resolve(catalog_with('model'))
+      end,
+    })
+
+    config_file.get_opencode_providers()
+    local stale = config_file.providers_promise
+    -- Deliver the failure up to the point where its handler is queued, not run.
+    local steps = 0
+    while #queued > 0 and not stale:is_rejected() and steps < 50 do
+      steps = steps + 1
+      table.remove(queued, 1)()
+    end
+    assert.is_true(stale:is_rejected())
+
+    local refreshed = config_file.get_opencode_providers({ refresh = true })
+    local kept = config_file.providers_promise
+
+    -- The failed read's handler runs only now, after the refresh replaced it.
+    while #queued > 0 do
+      local batch = queued
+      queued = {}
+      for _, fn in ipairs(batch) do
+        fn()
+      end
+    end
+    vim.schedule = function(fn)
+      fn()
+    end
+
+    assert.is_not_nil(kept)
+    assert.equals(kept, config_file.providers_promise)
+    assert.is_not_nil(config_file.get_model_info('provider', 'model'))
+    assert.equals(2, calls)
+    refreshed:wait()
+  end)
+
   it('gets subagents from the selected protocol', function()
     Promise.spawn(function()
       set_operations({

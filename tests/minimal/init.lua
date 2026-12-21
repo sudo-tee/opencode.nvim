@@ -32,6 +32,11 @@ _G.test_plugin_root = plugin_root
 -- For debugging
 vim.opt.termguicolors = true
 vim.opt.shadafile = 'NONE'
+-- Spec files run as parallel nvim processes that share the home directory and
+-- the working directory. A swap file for an unnamed buffer is named after the
+-- working directory, so those processes would race on one swap file and on
+-- creating the swap directory.
+vim.opt.swapfile = false
 
 require('opencode')
 

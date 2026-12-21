@@ -6,6 +6,12 @@ local log = require('opencode.log')
 
 local M = {}
 
+---Behind the server's session_asset flag it keeps an index of the media and
+---documents a session's transcript shows; the plugin lists no assets and reads
+---attachments from the message parts in the snapshot.
+local asset_index =
+  'keeps the experimental session asset index current; the plugin lists no assets and reads attachments from the message parts in the snapshot'
+
 ---Event types with no handler on purpose; each reason says why the missing
 ---projection has no user-visible consequence.
 M.EXEMPT = {
@@ -25,6 +31,9 @@ M.EXEMPT = {
   ['session.status'] = 'ephemeral busy/idle/retry broadcast; the durable execution lifecycle events plus session.retry.scheduled already carry these signals',
   ['session.idle'] = 'ephemeral viewer read-state watermark managed server-side; no UI consumption in the plugin',
   ['session.diff'] = 'ephemeral TUI diff-panel refresh signal; the plugin pulls diff data through the API on demand',
+  ['session.asset.added'] = asset_index,
+  ['session.asset.updated'] = asset_index,
+  ['session.asset.removed'] = asset_index,
   ['session.updated'] = 'v1-protocol session info event still shipped in the binary; the v2 observation consumes v2 events only',
 }
 
@@ -38,8 +47,14 @@ M.KNOWN_GAPS = {
 }
 
 -- Keep the contract strict for other entries while checking versions on either
--- side of the 2.4.5 introduction of this server-only event.
-local versioned_exemptions = { ['session.tool.durable'] = true }
+-- side of the 2.4.5 introduction of this server-only event, and of the newer
+-- server versions that introduced the asset index events.
+local versioned_exemptions = {
+  ['session.tool.durable'] = true,
+  ['session.asset.added'] = true,
+  ['session.asset.updated'] = true,
+  ['session.asset.removed'] = true,
+}
 
 ---@param source_path string path to the opencode schema source: a compiled binary/JS
 ---file, or a directory holding the *.ts schema (event definitions live across

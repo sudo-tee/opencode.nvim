@@ -2,8 +2,18 @@ local store = require('opencode.state.store')
 local log = require('opencode.log')
 local renderer_context = require('opencode.ui.renderer.ctx')
 
+---@class OpencodeSubmissionTurn
+---@field source OpencodeSubmissionTarget
+---@field target OpencodeSubmissionTarget
+---@field context? OpencodeContext
+---@field done Promise<nil>
+---@field before? Promise<nil>
+---@field dispatched? boolean Replacing the draft cannot cancel an operation already sent to the server.
+
 ---@class OpencodeSessionTabRuntime
----@field _draft_release? fun() Cancel pending server-session materialization when the tab closes.
+---@field draft_creation? OpencodeDraftCreation
+---@field prompt_denied? boolean Result of the last file guard on this tab.
+---@field mapping? OpencodePathMapping Mapping of the bound session, independent of the foreground cwd.
 ---@field id string Logical panel-tab identifier
 ---@field group string Owning project/server group
 ---@field active_session OpencodeSession|nil
@@ -21,7 +31,6 @@ local renderer_context = require('opencode.ui.renderer.ctx')
 ---@field display_route string|nil
 ---@field current_mode string|nil
 ---@field last_output number
----@field last_sent_context OpencodeContext|nil
 ---@field current_context_config OpencodeContextConfig|nil
 ---@field context_updated_at number|nil
 ---@field restore_points RestorePoint[]
@@ -68,7 +77,6 @@ local RUNTIME_KEYS = {
   'display_route',
   'current_mode',
   'last_output',
-  'last_sent_context',
   'current_context_config',
   'context_updated_at',
   'restore_points',
@@ -144,7 +152,6 @@ local function default_runtime(id)
     display_route = nil,
     current_mode = nil,
     last_output = 0,
-    last_sent_context = nil,
     current_context_config = nil,
     context_updated_at = nil,
     restore_points = {},
@@ -495,7 +502,7 @@ end
 ---@return OpencodeContext|nil
 function M.get_context()
   local runtime = M.current()
-  return runtime and vim.deepcopy(runtime.context_data --[[@as table]]) --[[@as OpencodeContext]] or nil
+  return runtime and runtime.context_data or nil
 end
 
 ---@param tab_id string
@@ -515,20 +522,6 @@ function M.update_user_message_count(tab_id, session_id, delta)
 
   if store.get('active_session_tab') == tab_id then
     store.set('user_message_count', counts)
-  end
-end
-
----@param tab_id string
----@param context_data OpencodeContext|nil
-function M.set_last_sent_context(tab_id, context_data)
-  local runtime = runtimes[tab_id]
-  if not runtime then
-    return
-  end
-
-  runtime.last_sent_context = vim.deepcopy(context_data --[[@as table]]) --[[@as OpencodeContext?]]
-  if store.get('active_session_tab') == tab_id then
-    store.set('last_sent_context', runtime.last_sent_context)
   end
 end
 
@@ -574,6 +567,61 @@ function M.update_model_state(tab_id, update)
   end
 end
 
+-- Admission follows the remote session; attachment edits follow the originating draft.
+---@type OpencodeSubmissionTurn[]
+local turns = {}
+
+function M.edit_captures(drop, tab_id)
+  for _, turn in ipairs(turns) do
+    if not turn.target.revoked and turn.source.tab_id == tab_id and turn.context then
+      drop(turn.context)
+    end
+  end
+end
+
+local function belongs(turn, session_id, tab_id, connection)
+  local target = turn.source
+  return (not turn.target.revoked or turn.dispatched)
+    and (target.session and target.session.id) == session_id
+    and (session_id or target.tab_id == tab_id)
+    and (not target.connection or target.connection == connection)
+end
+
+local function mount_current(preserve_ui)
+  local runtime = runtime_from_current(new_id(), preserve_ui)
+  runtimes[runtime.id] = runtime
+  for _, turn in ipairs(turns) do
+    if not turn.source.tab_id then
+      turn.source.tab_id = runtime.id
+    end
+  end
+  renderer_context.select(runtime.renderer_context)
+  store.set('active_session_tab', runtime.id)
+  verify_unique_session_tabs('mount_current')
+  return runtime
+end
+
+---@param turn OpencodeSubmissionTurn
+function M.enqueue(turn)
+  local target = turn.source
+  for i = #turns, 1, -1 do
+    if belongs(turns[i], target.session and target.session.id, target.tab_id, target.connection) then
+      turn.before = turns[i].done
+      break
+    end
+  end
+  turns[#turns + 1] = turn
+end
+
+function M.release_turn(turn)
+  for i, pending in ipairs(turns) do
+    if pending == turn then
+      table.remove(turns, i)
+      return
+    end
+  end
+end
+
 ---@return OpencodeSessionTabRuntime
 function M.ensure_current()
   local id = store.get('active_session_tab')
@@ -590,13 +638,7 @@ function M.ensure_current()
     return existing
   end
 
-  id = new_id()
-  local runtime = runtime_from_current(id, false)
-  runtimes[id] = runtime
-  renderer_context.select(runtime.renderer_context)
-  store.set('active_session_tab', id)
-  verify_unique_session_tabs('ensure_current')
-  return runtime
+  return mount_current(false)
 end
 
 ---@param runtime OpencodeSessionTabRuntime
@@ -629,7 +671,7 @@ end
 
 ---@param session OpencodeSession|nil
 ---@return OpencodeSessionTabRuntime
-function M.create(session)
+function M.create(session, mapping)
   if session and session.id then
     local existing = M.owner_of(session.id)
     if existing then
@@ -640,13 +682,15 @@ function M.create(session)
 
   local runtime = runtime_from_current(new_id(), false)
   runtime.active_session = normalize_session(session)
+  if runtime.active_session and runtime.active_session.location then
+    runtime.mapping = mapping or require('opencode.util').capture_path_map()
+  end
   runtime.messages = nil
   runtime.current_message = nil
   runtime.pending_permissions = {}
   runtime.pending_prompt_permissions = {}
   runtime.pending_questions = {}
   runtime.restore_points = {}
-  runtime.last_sent_context = nil
   runtime.user_message_count = {}
   runtime.cost = 0
   runtime.tokens_count = 0
@@ -657,8 +701,61 @@ function M.create(session)
 end
 
 ---@param runtime OpencodeSessionTabRuntime
+---@param session OpencodeSession?
+---@param connection OpencodeServer
+---@param source? OpencodeSessionTabRuntime Placeholder being restored, possibly in the same tab.
+function M.continue_submissions(runtime, session, connection, source)
+  local origin = source or runtime
+  local from, to = origin.active_session and origin.active_session.id, session and session.id
+  local previous
+  for _, turn in ipairs(turns) do
+    local target = turn.source
+    if not turn.target.revoked and target.tab_id == origin.id and belongs(turn, from, origin.id, connection) then
+      local location = session and session.location or target.location
+      turn.source = vim.tbl_extend('force', target, {
+        tab_id = runtime.id,
+        session = session,
+        connection = connection,
+        location = location,
+        server_directory = source and target.mapping.to_server(location.directory) or target.server_directory,
+        restored_from = source and origin.id or target.restored_from,
+      })
+      -- Restoring a draft can discover an earlier admission in the same remote session.
+      turn.before = previous or turn.before
+    end
+    if belongs(turn, to, runtime.id, connection) then
+      previous = turn.done
+    end
+  end
+end
+
+---@param runtime OpencodeSessionTabRuntime
+---@param invocation? OpencodeSubmissionTarget Only this run_new requested the replacement.
+---@param connection OpencodeServer
+function M.replace_draft(runtime, invocation, connection)
+  for _, turn in ipairs(turns) do
+    if turn.source.tab_id == runtime.id then
+      if invocation and turn.target == invocation then
+        turn.source = vim.tbl_extend('force', invocation, { tab_id = runtime.id, connection = connection })
+      else
+        turn.target.revoked = true
+      end
+    end
+  end
+  local entry = runtime.draft_creation
+  if entry then
+    runtime.draft_creation = nil
+    entry.cancel()
+  end
+end
+
+---@param runtime OpencodeSessionTabRuntime
 ---@param session OpencodeSession|nil
-function M.set_session(runtime, session)
+function M.set_session(runtime, session, mapping)
+  if (runtime.active_session and runtime.active_session.id) ~= (session and session.id) then
+    runtime.prompt_denied = nil
+    runtime.mapping = session and (mapping or (session.location and require('opencode.util').capture_path_map()))
+  end
   runtime.active_session = normalize_session(session)
   verify_unique_session_tabs('set_session')
   notify_change()
@@ -669,8 +766,8 @@ function M.remove(runtime)
   if not runtime then
     return
   end
-  if runtime._draft_release then
-    runtime._draft_release()
+  if runtime.draft_creation then
+    runtime.draft_creation.cancel()
   end
   runtime.renderer_context:close()
   runtimes[runtime.id] = nil
@@ -684,6 +781,7 @@ end
 
 ---Reset the in-memory tab registry. Intended for teardown and tests.
 function M.reset()
+  turns = {}
   for _, runtime in pairs(runtimes) do
     runtime.renderer_context:close()
   end
@@ -702,11 +800,7 @@ function M.setup()
   end
   setup_done = true
 
-  local runtime = runtime_from_current(new_id(), true)
-  runtimes[runtime.id] = runtime
-  renderer_context.select(runtime.renderer_context)
-  store.set('active_session_tab', runtime.id)
-  verify_unique_session_tabs('setup')
+  mount_current(true)
 end
 
 return M

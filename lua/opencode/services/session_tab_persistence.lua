@@ -166,6 +166,11 @@ local function save_group(key, group, reason)
   local cwd, server = group.cwd, group.server
   ---@type OpencodeSessionTabSnapshot
   local snapshot = { version = 2, project = group.project, cwd = cwd, server = server, tabs = {}, active_index = 0 }
+  local previous = synced[key]
+  local previous_active = previous and previous.tabs[previous.active_index]
+  local selected = tabs.get(tabs.selection(key))
+  local active_id = selected and selected.active_session and selected.active_session.id
+    or (previous_active and previous_active.session_id)
   for _, runtime in ipairs(tabs.list(key)) do
     local session = runtime.active_session
     if session then
@@ -176,7 +181,7 @@ local function save_group(key, group, reason)
         bound_directory = runtime.bound_directory,
         session_locked = runtime.session_locked,
       })
-      if runtime.id == tabs.selection(key) then
+      if session.id == active_id then
         snapshot.active_index = #snapshot.tabs
       end
     end
@@ -218,10 +223,20 @@ local function save_group(key, group, reason)
   return ok
 end
 
----@param current OpencodeSessionTabRuntime[]
----@param background boolean
+---@param tab OpencodeSessionTabRuntime
 ---@return boolean
-local function untouched(current, background)
+function M.can_restore_draft(tab)
+  if tabs.current() ~= tab or tab.active_session or tab.draft_creation then
+    return false
+  end
+  local ctx = require('opencode.context').get_context()
+  return #(ctx.mentioned_files or {}) == 0
+    and #(ctx.selections or {}) == 0
+    and #(ctx.review_comments or {}) == 0
+    and #(ctx.mentioned_subagents or {}) == 0
+end
+
+local function can_load(current, background)
   return #current == 1 and (background or not current[1].active_session)
 end
 
@@ -239,6 +254,7 @@ end
 ---@param is_current fun(): boolean
 ---@param before_switch? fun(replacing_draft?: boolean)
 local restore_snapshot = Promise.async(function(snapshot, current, cwd, background, is_current, before_switch)
+  local mapping = util.capture_path_map(cwd)
   local connection = server_job.ensure_server():await()
   if not connection then
     error('Server failed to start')
@@ -255,15 +271,12 @@ local restore_snapshot = Promise.async(function(snapshot, current, cwd, backgrou
     if not seen[entry.session_id] and directories_exist(entry) then
       seen[entry.session_id] = true
       table.insert(candidates, { entry = entry, index = index })
+      local known = { directory = entry.directory }
       table.insert(
         lookups,
-        lookup(
-          connection,
-          entry.session_id,
-          { directory = entry.directory },
-          util.apply_path_map,
-          util.apply_reverse_path_map
-        ):catch(function(err)
+        lookup(connection, entry.session_id, known, mapping.to_server, function(path)
+          return util.host_location(mapping, { directory = path }, known).directory
+        end):catch(function(err)
           log.warn('session lookup failed for %s: %s', entry.session_id, tostring(err))
           return nil
         end)
@@ -274,7 +287,7 @@ local restore_snapshot = Promise.async(function(snapshot, current, cwd, backgrou
 
   -- Lookups yield; explicit session actions or cwd changes meanwhile take priority.
   local latest = tabs.list()
-  if not is_current() or latest[1] ~= current or not untouched(latest, background) then
+  if not is_current() or latest[1] ~= current or not can_load(latest, background) then
     return
   end
   local occupied = current.active_session and current.active_session.id
@@ -283,7 +296,7 @@ local restore_snapshot = Promise.async(function(snapshot, current, cwd, backgrou
   for i, item in ipairs(candidates) do
     local session = sessions[i]
     if session and session.id ~= occupied then
-      local runtime = tabs.create(session)
+      local runtime = tabs.create(session, mapping)
       runtime.current_cwd = item.entry.directory
       runtime.bound_directory = item.entry.bound_directory
       if item.entry.bound_directory then
@@ -297,7 +310,7 @@ local restore_snapshot = Promise.async(function(snapshot, current, cwd, backgrou
     end
   end
   -- Background restores keep the current tab active for the explicit new session.
-  if #restored > 0 and not background then
+  if #restored > 0 and not background and M.can_restore_draft(current) then
     replaying_restore = true
     if save_timer then
       save_timer:stop()
@@ -308,6 +321,7 @@ local restore_snapshot = Promise.async(function(snapshot, current, cwd, backgrou
         before_switch(true)
       end
       selected.input_content = current.input_content
+      tabs.continue_submissions(selected, selected.active_session, connection, current)
       tabs.remove(current)
       tabs.activate(selected)
     end)
@@ -403,7 +417,7 @@ function M.restore(background, before_switch, directory)
     group.attempted = true
     group.failed = false
     local current = tabs.list()
-    if not untouched(current, background) then
+    if not can_load(current, background) then
       log.debug('restore skip: current tab is no longer untouched', { tabs = #current })
       return
     end
@@ -414,9 +428,16 @@ function M.restore(background, before_switch, directory)
     end
     group.restoring = true
     group.restore_generation = request
-    local selection = restore_snapshot(snapshot, current[1], cwd, background, function()
-      return owner == group and request == generation
-    end, before_switch):await()
+    local selection = restore_snapshot(
+      snapshot,
+      current[1],
+      cwd,
+      background or not M.can_restore_draft(current[1]),
+      function()
+        return owner == group and request == generation
+      end,
+      before_switch
+    ):await()
     if group.restore_generation == request then
       group.restoring = false
       if request ~= generation then

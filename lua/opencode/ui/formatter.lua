@@ -990,10 +990,15 @@ local function format_editor_context(output, part, context)
   if source and (source.kind == 'provider' or source.kind == 'attachment') then
     local label = source.file_name or source.kind
     local line = output:add_line(label)
-    if label:sub(1, 1) == '/' and vim.fn.filereadable(label) == 1 then
+    if util.is_absolute_path(label) and vim.fn.filereadable(label) == 1 then
       output:add_target({ kind = 'file', path = label, range = { line = line, start_col = 0, end_col = #label } })
     end
+    local body_start = output:get_line_count() + 1
     output:add_lines(vim.split(part.text, '\n', { plain = true }))
+    local body_end = output:get_line_count()
+    if source.kind == 'provider' and body_end > body_start then
+      output:add_fold(body_start, body_end)
+    end
     return
   end
   M._format_selection_context(output, part, context)

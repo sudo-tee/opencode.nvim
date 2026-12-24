@@ -74,7 +74,7 @@ describe('opencode.commands.handlers.workflow', function()
 
     it('sends multiline input and retains auto-hide after requesting a send', function()
       submit({ 'hello', 'world' })
-      assert.stub(send_message).was_called_with('hello\nworld')
+      assert.equals('hello\nworld', send_message.calls[1].vals[1])
       assert.stub(hide).was_called(1)
     end)
 
@@ -124,6 +124,25 @@ describe('opencode.commands.handlers.workflow', function()
       assert.stub(notify).was_called_with('Unknown command: missing', vim.log.levels.WARN)
       assert.stub(send_message).was_not_called()
       assert.stub(hide).was_not_called()
+    end)
+
+    it('restores the original slash input and propagates a failed skill catalog read', function()
+      local previous = state.opencode_server
+      local lookup = Promise.new()
+      local connection = require('tests.unit.services_spec_support').mock_connection()
+      connection.operations.list_skills = function()
+        return lookup
+      end
+      local lines = { '/remote-skill review', 'second line' }
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      local running = workflow.actions.submit_input_prompt()
+      lookup:reject('skill catalog offline')
+      local ok, err = pcall(running.wait, running)
+      state.jobs.set_server(previous)
+      assert.is_false(ok)
+      assert.matches('skill catalog offline', tostring(err))
+      assert.same(lines, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.stub(notify).was_not_called_with('Unknown command: remote-skill review\nsecond line', vim.log.levels.WARN)
     end)
   end)
 

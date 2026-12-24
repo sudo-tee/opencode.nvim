@@ -43,16 +43,9 @@ M.pick = Promise.async(function()
   local input_window = require('opencode.ui.input_window')
 
   local ok, skills = pcall(function()
-    local connection = server_job.ensure_server():await()
-    local util = require('opencode.util')
-    return connection.operations
-      .list_skills(
-        connection,
-        { directory = state.current_cwd or vim.fn.getcwd() },
-        util.apply_path_map,
-        util.apply_reverse_path_map
-      )
-      :await()
+    local target = state.session.submission_target()
+    target.connection = target.connection or server_job.ensure_server():await()
+    return require('opencode.config_file').get_skills(target):await()
   end)
 
   if not ok or not skills then

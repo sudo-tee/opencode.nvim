@@ -103,10 +103,24 @@ describe('session tab persistence', function()
     assert.is_nil(saved.tabs[1].messages)
     assert.is_nil(saved.tabs[1].pending_permissions)
     restart()
+    config.server.path_map = function(path)
+      return '/remote' .. path
+    end
+    connection.operations.get_session = require('opencode.protocols.v1.operations').get_session
+    local request = stub(require('opencode.transport'), 'request', function(_, req)
+      local native = vim.uri_decode(req.query):match('^directory=(.*)$')
+      return Promise.new():resolve({
+        status = 200,
+        body = vim.json.encode({ id = req.path:match('[^/]+$'), directory = native .. '/.' }),
+      })
+    end)
     restore()
+    request:revert()
     local restored = tabs.list()
     assert.equals(2, #restored)
     assert.equals('first', restored[1].active_session.id)
+    assert.equals(temporary, restored[1].active_session.location.directory)
+    assert.equals(vim.fn.getcwd(), restored[2].active_session.location.directory)
     assert.equals('second', tabs.current().active_session.id)
     assert.equals(temporary, restored[1].bound_directory)
     assert.equals(vim.fn.getcwd(), restored[1].bound_editor_cwd)
@@ -434,6 +448,32 @@ describe('session tab persistence', function()
     restoring:wait()
     assert.equals('second', state.active_session.id)
     assert.same({ 'Draft during startup' }, state.input_content)
+  end)
+
+  it('retains the original draft when an attachment is added while looking up the saved session', function()
+    save_tabs()
+    local original_layout = vim.json.decode(table.concat(vim.fn.readfile(snapshot_path()), '\n'))
+    restart()
+    local ctx = require('opencode.context')
+    local saved = ctx.snapshot()
+    local draft = tabs.current()
+    local lookup = Promise.new()
+    connection.operations.get_session = function(_, id, location)
+      return lookup:and_then(function()
+        return { id = id, location = location }
+      end)
+    end
+    local restoring = service.restore(false)
+    local path = vim.fn.getcwd() .. '/Makefile'
+    ctx.add_file(path)
+    lookup:resolve(true)
+    restoring:wait()
+    assert.same(draft, tabs.current())
+    assert.is_nil(draft.active_session)
+    assert.same({ path }, ctx.get_context().mentioned_files)
+    assert.is_true(service.save())
+    assert.same(original_layout, vim.json.decode(table.concat(vim.fn.readfile(snapshot_path()), '\n')))
+    ctx.restore(saved)
   end)
 
   it('does not resurrect tabs after all tabs were explicitly closed', function()

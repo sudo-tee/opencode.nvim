@@ -4,7 +4,7 @@ local M = {}
 ---@param highlight string
 function M.update_highlights(win_id, highlight)
   local current = vim.api.nvim_get_option_value('winhighlight', { win = win_id })
-  local parts = vim.split(current, ',')
+  local parts = vim.split(current, ',', { trimempty = true })
 
   parts = vim.tbl_filter(function(part)
     return not part:match('^WinBar:') and not part:match('^WinBarNC:')

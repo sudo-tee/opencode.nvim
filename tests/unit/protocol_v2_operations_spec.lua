@@ -475,7 +475,10 @@ describe('V2 protocol operations', function()
       .submit(connection, 'ses-1', {
         id = 'msg_client',
         text = 'hello @main.lua',
-        context = { { text = 'selected', source = { kind = 'selection', file_name = 'main.lua', range = '1-2' } } },
+        context = {
+          { text = 'selected', source = { kind = 'selection', file_name = 'main.lua', range = '1-2' } },
+          { text = '```\nexcerpt\n```\n\nComment:\nwhy?', source = { kind = 'provider', file_name = 'man:a:b' } },
+        },
         files = {
           {
             server_uri = 'file:///host/project/main.lua',
@@ -512,6 +515,10 @@ describe('V2 protocol operations', function()
         {
           uri = 'data:text/plain;base64,c2VsZWN0ZWQ=',
           name = 'editor-context:selection:main.lua:1-2',
+        },
+        {
+          uri = 'data:text/plain;base64,' .. vim.base64.encode('```\nexcerpt\n```\n\nComment:\nwhy?'),
+          name = 'editor-context:provider:man:a:b',
         },
         {
           uri = 'file:///server/project/main.lua',
@@ -691,6 +698,15 @@ describe('V2 protocol operations', function()
     assert.equals('/api/session/ses-1/prompt', calls[3].path)
     assert.same({ text = 'hello' }, vim.json.decode(calls[3].body))
     assert.same(original, input)
+    calls = {}
+    local refused = operations
+      .submit(ready_connection(), 'ses-1', input, nil, nil, function(stage)
+        return stage == 'settings'
+      end)
+      :wait()
+    assert.is_false(refused)
+    assert.equals(2, #calls)
+    assert.equals('/api/session/ses-1/model', calls[2].path)
   end)
 
   it('does not submit a prompt when a session setting fails', function()

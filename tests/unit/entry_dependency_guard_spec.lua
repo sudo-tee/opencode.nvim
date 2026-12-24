@@ -25,10 +25,10 @@ describe('entry contracts', function()
 
   it('keeps builtin slash commands command-addressable', function()
     local commands = require('opencode.commands')
-    local slash = require('opencode.commands.slash')
+    local slash = require('opencode.slash_commands')
     local command_defs = commands.get_commands()
 
-    for slash_cmd, def in pairs(slash.get_builtin_command_definitions()) do
+    for slash_cmd, def in pairs(slash.get_definitions()) do
       assert.is_string(def.cmd_str, slash_cmd .. ' should define cmd_str routing')
       assert.is_true(#def.cmd_str > 0, slash_cmd .. ' cmd_str should not be empty')
       local top_cmd = vim.split(def.cmd_str, ' ', { trimempty = true })[1]

@@ -20,7 +20,7 @@ local function sync_cache_connection()
   return connection
 end
 
-local resource = Promise.async(function(name, location, connection)
+local resource = Promise.async(function(name, location, connection, mapping)
   if not connection then
     connection = server_job.ensure_server():await()
     sync_cache_connection()
@@ -32,12 +32,12 @@ local resource = Promise.async(function(name, location, connection)
   return operation(
     connection,
     location or { directory = require('opencode.state').current_cwd or vim.fn.getcwd() },
-    util.apply_path_map,
-    util.apply_reverse_path_map
+    mapping and mapping.to_server or util.apply_path_map,
+    mapping and mapping.to_host or util.apply_reverse_path_map
   )
 end)
 
----@type fun(target?: {connection:OpencodeServer, location:OpencodeLocation}): Promise<OpencodeConfigFile|nil>
+---@type fun(target?: {connection:OpencodeServer, location:OpencodeLocation, mapping?:OpencodePathMapping}): Promise<OpencodeConfigFile|nil>
 M.get_opencode_config = Promise.async(function(target)
   local request
   if not target then
@@ -45,8 +45,9 @@ M.get_opencode_config = Promise.async(function(target)
     request = M.config_promise
   end
   if not request then
+    local mapping = target and target.mapping
     request = Promise.retry(function()
-      return resource('get_config', target and target.location, target and target.connection)
+      return resource('get_config', target and target.location, target and target.connection, mapping)
     end, 3, 500)
     if not target then
       M.config_promise = request
@@ -172,11 +173,12 @@ M.get_model_info = function(provider, model)
   return normalized
 end
 
----@type fun(target?: {connection:OpencodeServer, location:OpencodeLocation}): Promise<string[]>
+---@type fun(target?: {connection:OpencodeServer, location:OpencodeLocation, mapping?:OpencodePathMapping}): Promise<string[]>
 M.get_opencode_agents = Promise.async(function(target)
   local empty_agents = {}
+  local mapping = target and target.mapping
   return Promise.retry(function()
-    return resource('list_primary_agents', target and target.location, target and target.connection):and_then(
+    return resource('list_primary_agents', target and target.location, target and target.connection, mapping):and_then(
       function(agents)
         if agents and #agents > 0 then
           return agents
@@ -199,10 +201,24 @@ M.get_subagents = Promise.async(function()
   return resource('list_subagents'):await() or {}
 end)
 
----@type fun(directory?:string): Promise<table<string, table>|nil>
-M.get_user_commands = Promise.async(function(directory)
-  return resource('get_user_commands', directory and { directory = directory }):await()
-end)
+---@param target? OpencodeSubmissionTarget
+---@return Promise<table<string, table>|nil>
+function M.get_user_commands(target)
+  target = target or require('opencode.state').session.submission_target()
+  return resource('get_user_commands', target.location, target.connection, target.mapping)
+end
+
+---@param target? OpencodeSubmissionTarget
+---@return Promise<OpencodeSkill[]>
+function M.get_skills(target)
+  local state = require('opencode.state')
+  target = target or state.session.submission_target()
+  local connection = target.connection or state.opencode_server
+  if not (connection and connection.operations and connection.operations.list_skills) then
+    return Promise.new():resolve({})
+  end
+  return resource('list_skills', target.location, connection, target.mapping)
+end
 
 ---Does this opencode user command take arguments?
 ---@param command OpencodeCommand

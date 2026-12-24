@@ -415,7 +415,7 @@ describe('input_window', function()
 
       assert.same({ '' }, vim.api.nvim_buf_get_lines(input_buf, 0, -1, false))
       assert.same({ '' }, state.input_content)
-      assert.stub(messaging.send_message).was_called_with('hello world')
+      assert.equals('hello world', messaging.send_message.calls[1].vals[1])
 
       messaging.send_message:revert()
       vim.api.nvim_del_augroup_by_id(group)

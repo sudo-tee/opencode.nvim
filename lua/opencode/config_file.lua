@@ -116,15 +116,25 @@ M.get_workspace_snapshot_path = Promise.async(function(directory)
   return vim.fs.normalize(path)
 end)
 
+---The server can answer a location's catalog before it has merged that location's
+---config, so the answer read earlier for this connection can lack models or list
+---ones the config replaces. A read still in flight is kept: its answer is as
+---current as a new request's.
+---@param opts? { refresh?: boolean } Read the catalog again instead of reusing the last settled answer
 ---@return Promise<OpencodeProvidersResponse|nil>
-function M.get_opencode_providers()
+function M.get_opencode_providers(opts)
   sync_cache_connection()
-  if not M.providers_promise then
-    M.providers_promise = resource('get_model_catalog')
+  local request = M.providers_promise
+  if not request or (opts and opts.refresh and request:is_resolved()) then
+    request = resource('get_model_catalog')
+    M.providers_promise = request
   end
-  return M.providers_promise:catch(function(err)
+  return request:catch(function(err)
     vim.notify('Error fetching Opencode providers: ' .. vim.inspect(err), vim.log.levels.ERROR)
-    M.providers_promise = nil
+    -- A refreshed request owns the cache now; a superseded failure must not drop it.
+    if M.providers_promise == request then
+      M.providers_promise = nil
+    end
     return nil
   end)
 end

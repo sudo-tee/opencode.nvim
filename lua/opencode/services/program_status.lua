@@ -166,7 +166,7 @@ local function observe_open_tabs()
   local observations = {}
   for _, runtime in ipairs(tabs.all()) do
     if runtime.active_session then
-      observations[runtime.id] = connection:observe(runtime.active_session)
+      observations[runtime.id] = require('opencode.state.session').observe(connection, runtime.active_session, runtime)
     end
   end
   return observations

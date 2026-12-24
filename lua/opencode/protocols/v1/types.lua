@@ -63,8 +63,6 @@
 ---@field load_older fun(self: OpencodeV1Observation): Promise<nil>
 ---@field load_complete_history fun(self: OpencodeV1Observation): Promise<nil>
 ---@field interrupt fun(self: OpencodeV1Observation): Promise<boolean>
----@field revert_message fun(self: OpencodeV1Observation, message_id: string, path_map?: OpencodeV1PathMap, reverse_path_map?: OpencodeV1PathMap): Promise<SessionRevertInfo>
----@field unrevert_messages fun(self: OpencodeV1Observation, path_map?: OpencodeV1PathMap, reverse_path_map?: OpencodeV1PathMap): Promise<boolean>
 ---@field reply_permission fun(self: OpencodeV1Observation, request_id: string, answer: table): Promise<boolean>
 ---@field reply_question fun(self: OpencodeV1Observation, request_id: string, answers: table<string, string[]>): Promise<boolean>
 ---@field reject_question fun(self: OpencodeV1Observation, request_id: string): Promise<boolean>

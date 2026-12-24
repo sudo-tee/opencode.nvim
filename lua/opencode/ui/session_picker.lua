@@ -198,8 +198,9 @@ end
 
 ---Prompt for a session title and return the renamed session, or nil on cancellation/failure.
 ---@param session OpencodeSession
+---@param native_location? OpencodeLocation
 ---@return Promise<OpencodeSession|nil>
-function M.rename(session)
+function M.rename(session, native_location)
   local promise = Promise.new()
   vim.schedule(function()
     vim.ui.input({ prompt = 'New session name: ', default = session.title or '' }, function(input)
@@ -208,7 +209,7 @@ function M.rename(session)
         return
       end
       session_runtime
-        .rename_session(session, input)
+        .rename_session(session, input, native_location)
         :and_then(function(updated)
           promise:resolve(updated)
         end)
@@ -225,10 +226,11 @@ end
 
 ---@param sessions OpencodeSession[]
 ---@param callback fun(session: OpencodeSession|nil)
----@param opts? { scope?: 'project' | 'global' }
+---@param opts? { scope?: 'project' | 'global', target?: OpencodeSubmissionTarget }
 function M.pick(sessions, callback, opts)
   opts = opts or {}
-  local connection = require('opencode.state').opencode_server
+  local project = opts.target or require('opencode.state').session.submission_target()
+  local connection = project.connection
   local preview_unsubscribe
 
   local function release_preview()
@@ -288,19 +290,20 @@ function M.pick(sessions, callback, opts)
     new = {
       key = config.keymap.session_picker.new_session,
       label = 'new',
-      fn = Promise.async(function(selected, opts)
+      fn = Promise.async(function(selected, picker)
         local parent_id
-        for _, s in ipairs(opts.items or {}) do
+        for _, s in ipairs(picker.items or {}) do
           if s.parentID ~= nil then
             parent_id = s.parentID
             break
           end
         end
 
-        local new_session = session_runtime.create_new_session(parent_id and { parentID = parent_id } or false):await()
+        local new_session =
+          session_runtime.create_session_entry(parent_id and { parentID = parent_id }, project):await()
         if new_session then
-          table.insert(opts.items, 1, new_session)
-          return opts.items
+          table.insert(picker.items, 1, new_session)
+          return picker.items
         end
       end),
       reload = true,
@@ -341,7 +344,7 @@ function M.pick(sessions, callback, opts)
       label = 'scope',
       fn = Promise.async(function(_, _)
         local new_scope = (opts.scope == 'global') and 'project' or 'global'
-        local new_sessions = Promise.wrap(session_runtime.list_sessions_by_scope(new_scope)):await()
+        local new_sessions = session_runtime.list_sessions_by_scope(new_scope, project):await()
         local filtered_sessions = session_runtime.filter_pickable_sessions(new_sessions, nil)
         opts.scope = new_scope
         return filtered_sessions
@@ -369,7 +372,9 @@ function M.pick(sessions, callback, opts)
       local current_seq = preview_seq
       target:set_lines({ 'Loading...' })
 
-      local observation = connection:observe(session_ref(session))
+      local ref = session_ref(session)
+      local observation = session.server_mapping and connection:observe(ref)
+        or require('opencode.state.session').observe(connection, ref)
       local released = false
       local unsubscribe
       local function release()
@@ -426,7 +431,7 @@ end
 
 ---@param sessions OpencodeSession[]
 ---@param cb fun(session: OpencodeSession|nil)
----@param opts? { scope?: 'project' | 'global' }
+---@param opts? { scope?: 'project' | 'global', target?: OpencodeSubmissionTarget }
 function M.select(sessions, cb, opts)
   local picker = require('opencode.ui.picker')
 

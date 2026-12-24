@@ -89,6 +89,8 @@ local resource_names = {
 ---@field _local_operations integer Operations retain the observation even without watchers
 ---@field _loading table<OpencodeObservedResource, {revision: integer}|nil> One active snapshot token per resource
 ---@field _event_revisions table<OpencodeObservedResource, integer>
+---@field revert_message fun(self: OpencodeObservation, message_id: string): Promise<SessionRevertInfo>
+---@field unrevert_messages fun(self: OpencodeObservation): Promise<boolean>
 ---@field reply_permission fun(self: OpencodeObservation, request_id: string, answer: {choice: 'once'|'always'|'reject', message?: string}): Promise<boolean>
 ---@field validate_message_options fun(self: OpencodeObservation, opts: SendMessageOpts, default_system?: string)
 ---@field prepare_message fun(self: OpencodeObservation, opts: SendMessageOpts, selected: OpencodeMessageSelection): table, OpencodeSessionTabModelUpdate
@@ -107,6 +109,7 @@ end
 --- both adapters translate through this one table.
 ---@type table<string, string>
 M.EDITOR_CONTEXT_WIRE_TYPES = {
+  provider = 'provider',
   selection = 'selection',
   review_comment = 'review-comment',
   diagnostics = 'diagnostics',
@@ -782,6 +785,15 @@ function M.close(connection, reason)
   for _, observation in pairs(connection.observations) do
     if observation._runtime.on_close then
       observation._runtime.on_close(observation, reason)
+    end
+    local sync = observation:read().sync.session.state
+    if sync == 'loading' or sync == 'stale' or (sync == 'unread' and observation:_watches('session')) then
+      observation._loading.session = nil
+      observation:read().sync.session = M.sync_error('connection_closed', reason)
+      -- A waiter may release its lease or close the connection again from its callback.
+      vim.schedule(function()
+        observation:_notify('session')
+      end)
     end
   end
   connection.observations = {}

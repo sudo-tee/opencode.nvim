@@ -403,25 +403,38 @@ function M.set_session_model(connection, session_id, model)
   })
 end
 
+---@alias OpencodeV2Dispatch fun(stage?: 'settings'):boolean
+-- Only the final POST spends attachments or releases the next command.
+local function prepare_session(connection, session_id, agent, model, dispatch)
+  if agent then
+    M.set_session_agent(connection, session_id, agent):await()
+    if model and dispatch and not dispatch('settings') then
+      return false
+    end
+  end
+  if model then
+    M.set_session_model(connection, session_id, model):await()
+  end
+  return not dispatch or dispatch()
+end
+
 ---@param connection OpencodeV2Connection
 ---@param session_id string
 ---@param _location? OpencodeLocation
 ---@param input OpencodeV2CommandInput
-function M.send_command(connection, session_id, _location, input)
+---@param dispatch? OpencodeV2Dispatch
+function M.send_command(connection, session_id, _location, input, dispatch)
   return Promise.async(function()
-    if input.agent then
-      M.set_session_agent(connection, session_id, input.agent):await()
-    end
+    local model
     if input.model then
       local provider_id, model_id = input.model:match('^(.-)/(.+)$')
       if not provider_id or not model_id then
         error('V2 send_command model must use provider/model format')
       end
-      M.set_session_model(connection, session_id, {
-        providerID = provider_id,
-        id = model_id,
-        variant = input.variant,
-      }):await()
+      model = { providerID = provider_id, id = model_id, variant = input.variant }
+    end
+    if not prepare_session(connection, session_id, input.agent, model, dispatch) then
+      return false
     end
     return empty_request(connection, 'V2 send_command', 'POST', '/api/session/' .. session_id .. '/command', {
       name = input.command,
@@ -540,24 +553,23 @@ end
 ---@param input OpencodeV2SubmitInput
 ---@param path_map? OpencodeV2PathMap
 ---@param reverse_path_map? OpencodeV2PathMap
----@return Promise<OpencodeV2Admission>
-function M.submit(connection, session_id, input, path_map, reverse_path_map)
+---@param dispatch? OpencodeV2Dispatch
+---@return Promise<OpencodeV2Admission|false>
+function M.submit(connection, session_id, input, path_map, reverse_path_map, dispatch)
   local body = prompt_body(input, path_map)
   return Promise.async(function()
     if input.skills and #input.skills > 0 then
       require_skill_support(connection, true):await()
+      if (input.agent or input.model) and dispatch and not dispatch('settings') then
+        return false
+      end
     end
-    if input.agent then
-      M.set_session_agent(connection, session_id, input.agent):await()
+    local model = input.model
+      and { providerID = input.model.providerID, id = input.model.modelID, variant = input.variant }
+    if not prepare_session(connection, session_id, input.agent, model, dispatch) then
+      return false
     end
-    if input.model then
-      M.set_session_model(connection, session_id, {
-        providerID = input.model.providerID,
-        id = input.model.modelID,
-        variant = input.variant,
-      }):await()
-    end
-    return json_request(
+    local value = json_request(
       connection,
       'V2 submit',
       'POST',
@@ -566,22 +578,24 @@ function M.submit(connection, session_id, input, path_map, reverse_path_map)
       body,
       path_map
     ):await()
-  end)():and_then(function(value)
     local admission = unwrap_data('V2 submit', value, reverse_path_map)
     if type(admission) ~= 'table' or type(admission.id) ~= 'string' then
       error('V2 submit returned an invalid admission', 0)
     end
     return admission
-  end)
+  end)()
 end
 
 ---@param connection OpencodeV2Connection
 ---@param session_id string
 ---@param skill_id string
 ---@return Promise<boolean>
-function M.activate_skill(connection, session_id, skill_id)
+function M.activate_skill(connection, session_id, skill_id, dispatch)
   return Promise.async(function()
     require_skill_support(connection, false):await()
+    if dispatch and not dispatch() then
+      return false
+    end
     return empty_request(
       connection,
       'V2 activate_skill',

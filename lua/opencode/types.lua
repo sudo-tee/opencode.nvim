@@ -1,15 +1,4 @@
 
----@class OpencodeDiagnostic
----@field message string
----@field severity number
----@field lnum number
----@field col number
----@field end_lnum? number
----@field end_col? number
----@field source? string
----@field code? string|number
----@field user_data? any
-
 ---@class OpencodeSessionSelection
 ---@field mode? string
 ---@field model? string
@@ -136,6 +125,8 @@
 ---@field directory string
 
 ---@class OpencodeSession
+---@field server_mapping? OpencodePathMapping Present on picker records whose paths are still in server coordinates.
+---@field requested_location? OpencodeLocation Known host directory from the creation request, checked against the returned server path.
 ---@field workspace string
 ---@field title string
 ---@field time { created: number, updated: number }
@@ -346,15 +337,16 @@
 --- TODO: add more picker-specific presets
 
 ---@class OpencodeContextConfig
+---@field providers table<string, table>
 ---@field enabled boolean
----@field cursor_data { enabled: boolean, context_lines?: number }
----@field diagnostics { enabled:boolean, info: boolean, warning: boolean, error: boolean, only_closest: boolean}
+---@field cursor_data? { enabled: boolean, context_lines?: number }
+---@field diagnostics? { enabled:boolean, info?: boolean, warning?: boolean, error?: boolean, only_closest?: boolean}
 ---@field current_file { enabled: boolean }
 ---@field selection { enabled: boolean }
 ---@field review_comments { enabled: boolean }
 ---@field agents { enabled: boolean }
 ---@field buffer { enabled: boolean }
----@field git_diff { enabled: boolean }
+---@field git_diff? { enabled: boolean }
 ---@field clipboard_image_provider OpencodeClipboardImageProvider
 
 ---@alias OpencodeClipboardImageProvider 'auto' | 'wayland' | 'x11' | 'windows' | 'macos'
@@ -363,10 +355,7 @@
 ---| 'current_file'
 ---| 'selection'
 ---| 'review_comments'
----| 'diagnostics'
----| 'cursor_data'
 ---| 'buffer'
----| 'git_diff'
 
 ---@class OpencodeDebugConfig
 ---@field enabled boolean
@@ -420,6 +409,9 @@
 ---@field [string] string[]
 
 ---@class OpencodeConfigModule
+---@field normalize_context fun(context?:table,moved?:table<string,string>):table
+---@field merge_options fun(layers:OpencodeConfig[]):OpencodeConfig
+---@field apply fun(opts:OpencodeConfig) Apply already merged options
 ---@field defaults OpencodeConfig
 ---@field values OpencodeConfig
 ---@field setup fun(opts?: OpencodeConfig): nil
@@ -434,14 +426,6 @@
 ---@field enabled boolean
 ---@field level 'debug' | 'info' | 'warn' | 'error'
 ---@field outfile string|nil
-
----@class OpencodeSlashCommandSpec
----@field desc? string
----@field args? boolean
----@field cmd_str? string
----@field command_name? string
----@field preset_args? string[]
----@field fn? fun(args:string[]|nil):nil|Promise<any>|any
 
 ---@class OpencodeDirectoryChange
 ---@field from string Directory the session is bound to (or was loaded from)
@@ -614,13 +598,10 @@
 
 ---@class OpencodeContext
 ---@field current_file OpencodeContextFile|nil
----@field cursor_data OpencodeContextCursorData|nil
 ---@field mentioned_files string[]|nil
 ---@field mentioned_subagents string[]|nil
 ---@field selections OpencodeContextSelection[]|nil
 ---@field review_comments? OpencodeContextReviewComment[]
----@field linter_errors OpencodeDiagnostic[]|nil
----@field automatic_context? table<string, string> Fingerprints for automatic payloads considered by the last submission
 
 ---@class OpencodeContextSelection
 ---@field file OpencodeContextFile
@@ -652,18 +633,10 @@
 ---@field anchor_side_line integer
 ---@field resolution? OpencodeReviewCommentResolution
 
----@class OpencodeContextCursorData
----@field line number
----@field column number
----@field line_content string
----@field lines_before string[]
----@field lines_after string[]
-
 ---@class OpencodeContextFile
 ---@field path string
 ---@field name string
 ---@field extension string
----@field sent_at? number
 
 ---@class OpencodeModelModalities
 ---@field input ('text'|'image'|'audio'|'video')[] Supported input modalities
@@ -741,12 +714,6 @@
 ---@field model OpencodeAgentModel|nil Optional model configuration
 ---@field prompt string|nil Optional custom prompt for the agent
 ---@field temperature number|nil Optional temperature setting
-
----@class OpencodeSlashCommand
----@field slash_cmd string The command trigger (e.g., "/help")
----@field desc string|nil Description of the command
----@field fn fun(args:string[]|nil):nil|Promise<any>|any Function to execute the command
----@field args boolean Whether the command accepts arguments
 
 ---@class OpencodeRevertSummary
 ---@field messages number Number of messages reverted

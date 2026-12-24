@@ -10,20 +10,21 @@ local M = {}
 ---@return OpencodeRecipe[] recipes
 function M.resolve(opts)
   local recipes = {} ---@type OpencodeRecipe[]
-  if not opts or not opts.recipes then
+  if not opts or not (opts.recipes or opts.context) then
     return opts, recipes
   end
-  local merged = {} ---@type table
-  for _, recipe in ipairs(opts.recipes) do
+  local layers = {}
+  for _, recipe in ipairs(opts.recipes or {}) do
     if type(recipe) == 'string' then
       recipe = require(recipe) --[[@as OpencodeRecipe]]
     end
     recipes[#recipes + 1] = recipe
     if recipe.opts then
-      merged = vim.tbl_deep_extend('force', merged, recipe.opts) --[[@as table]]
+      layers[#layers + 1] = recipe.opts
     end
   end
-  return vim.tbl_deep_extend('force', merged, opts), recipes
+  layers[#layers + 1] = opts
+  return require('opencode.config').merge_options(layers), recipes
 end
 
 ---@param recipes OpencodeRecipe[]

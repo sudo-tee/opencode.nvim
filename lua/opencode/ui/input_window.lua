@@ -124,7 +124,7 @@ function M.close()
 end
 
 ---@return string|nil # Input content, or nil when the input window is not mounted
----@return fun()? restore_unsent
+---@return fun(bound_id?:string)? restore_unsent
 function M.take_input()
   local windows = state.windows
   if not windows or not M.mounted(windows) then
@@ -142,7 +142,7 @@ function M.take_input()
     buffer = buf,
     modeline = false,
   })
-  local function restore_unsent()
+  local function restore_unsent(bound_id)
     local active = tab_id == state.active_session_tab
     local owner = active and state or (tab_id and state.session_tabs.get(tab_id))
     local buffers = owner and (owner.windows or owner._hidden_buffers)
@@ -150,7 +150,7 @@ function M.take_input()
       not owner
       or not buffers
       or buffers.input_buf ~= buf
-      or (owner.active_session and owner.active_session.id) ~= session_id
+      or (owner.active_session and owner.active_session.id) ~= (session_id or bound_id)
       or state.ui.get_buffer_changedtick(buf) ~= tick
     then
       require('opencode.log').notify('Input not sent; could not restore the original draft.', vim.log.levels.WARN)

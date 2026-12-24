@@ -396,13 +396,13 @@ describe('opencode.services.session_runtime', function()
         state.ui.clear_display_route()
         local restore = stub(ui, 'restore_hidden_windows').returns(case.restored)
         local clear_hidden = stub(state.ui, 'clear_hidden_window_state')
-        local guard = stub(session_runtime, 'is_prompting_allowed').returns(true)
+        local guard = stub(require('opencode.context'), 'check_prompt_guard').returns(true)
         local ok, err = pcall(function()
           session_runtime.open({ focus = 'input', start_insert = true, open_action = case.action }):wait()
           assert.stub(ui.create_windows).was_called(case.created and 1 or 0)
           assert.stub(restore).was_called(case.action == 'restore_hidden' and 1 or 0)
           assert.stub(clear_hidden).was_called(case.restored == false and 1 or 0)
-          assert.stub(guard).was_called(case.restore_position and 1 or 0)
+          assert.stub(guard).was_not_called()
           assert.stub(ui.focus_input).was_called_with({
             restore_position = case.restore_position,
             start_insert = true,
@@ -933,40 +933,63 @@ describe('opencode.services.session_runtime', function()
   describe('session switching presentation', function()
     local input_window = require('opencode.ui.input_window')
 
-    it('activates through the runtime without opening or focusing the panel', function()
-      local open = stub(session_runtime, 'open')
+    it('uses the bound mapping for ID navigation in place and in another tab', function()
+      local open = stub(session_runtime, 'open').returns(Promise.new():resolve('ok'))
+      local cwd, previous = vim.fn.getcwd(), config.server.path_map
+      local remote = cwd .. '/remote'
+      config.server.path_map = remote
+      state.session_tabs.ensure_current()
+      state.session.set_active({ id = 'before', location = { directory = cwd } })
+      state.opencode_server.operations.get_session = require('opencode.protocols.v1.operations').get_session
+      local queries = {}
+      local request = stub(require('opencode.transport'), 'request', function(_, req)
+        queries[#queries + 1] = vim.uri_decode(req.query)
+        config.server.path_map = cwd .. '/different'
+        return Promise.new():resolve({
+          status = 200,
+          body = vim.json.encode({ id = req.path:match('[^/]+$'), directory = remote .. '/tests' }),
+        })
+      end)
       session_runtime.switch_session('root1'):wait()
       assert.equal('root1', state.active_session.id)
       assert.stub(open).was_not_called()
       assert.stub(ui.focus_input).was_not_called()
       assert.stub(ui.focus_output).was_not_called()
+      session_runtime.open_session_in_tab_by_id('other'):wait()
+      request:revert()
       open:revert()
+      config.server.path_map = previous
+      assert.same({ 'directory=' .. remote, 'directory=' .. remote .. '/tests' }, queries)
+      assert.equal('other', state.active_session.id)
+      assert.equal(cwd .. '/tests', state.active_session.location.directory)
+      assert.equal(remote .. '/tests', state.session.active_observation():read().session.location.directory)
     end)
 
     it('opens a hidden panel only after activation succeeds', function()
       local pending = Promise.new()
-      local activate = stub(session_runtime, 'switch_session').returns(pending)
+      local lookup = stub(state.opencode_server.operations, 'get_session').returns(pending)
       local visible = stub(state.ui, 'is_visible').returns(false)
       local open = stub(session_runtime, 'open').returns(Promise.new():resolve())
       local switched = session_runtime.select_session('root1')
       assert.stub(open).was_not_called()
-      pending:resolve()
+      pending:resolve({ id = 'root1' })
       switched:wait()
       assert.stub(open).was_called(1)
-      activate:revert()
+      lookup:revert()
       visible:revert()
       open:revert()
     end)
 
     it('leaves the panel alone when activation fails', function()
-      local activate = stub(session_runtime, 'switch_session').returns(Promise.new():reject('lookup failed'))
+      local lookup =
+        stub(state.opencode_server.operations, 'get_session').returns(Promise.new():reject('lookup failed'))
       local open = stub(session_runtime, 'open')
       local switched = session_runtime.select_session('missing')
       assert.is_true(switched:is_rejected())
       assert.stub(open).was_not_called()
       assert.stub(ui.focus_input).was_not_called()
       assert.stub(ui.focus_output).was_not_called()
-      activate:revert()
+      lookup:revert()
       open:revert()
     end)
 
@@ -1445,13 +1468,13 @@ describe('opencode.services.session_runtime', function()
 
     it('clears active session and context', function()
       state.session.set_active({ id = 'old-session' })
-      state.session.set_last_sent_context({ some = 'context' })
+      state.context.set_accepted(state.opencode_server, 'old-session', { some = 'context' })
 
       session_runtime.handle_directory_change():wait()
 
       assert.truthy(state.active_session)
       assert.equal('test-session', state.active_session.id)
-      assert.is_nil(state.last_sent_context)
+      assert.is_nil(state.context.accepted(state.active_session.id))
       assert.stub(context.unload_attachments).was_called()
     end)
 

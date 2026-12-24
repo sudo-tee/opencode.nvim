@@ -340,6 +340,18 @@ describe('opencode.services.agent_model', function()
     assert.equal('build', state.current_mode)
   end)
 
+  it('does not consult or switch the foreground child for a background command', function()
+    set_observation({ id = 'foreground-child', parentID = 'other' })
+    state.model.set_mode('build')
+    local notify = stub(require('opencode.log'), 'notify')
+    local changed =
+      agent_model.switch_to_mode('plan', { session = { id = 'background' }, connection = state.opencode_server }):wait()
+    notify:revert()
+    assert.is_false(changed)
+    assert.equals('build', state.current_mode)
+    assert.stub(notify).was_not_called()
+  end)
+
   it('allows switch_to_mode in parent session', function()
     set_observation({ id = 'parent1' })
     state.store.set('current_mode', nil)

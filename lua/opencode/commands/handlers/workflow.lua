@@ -17,69 +17,30 @@ local M = {
   actions = {},
 }
 
----@param command string
----@param args string[]|nil
-local function schedule_slash_history(command, args)
-  local joined_args = args and table.concat(args, ' ') or ''
-  vim.schedule(function()
-    history.write('/' .. command .. ' ' .. joined_args)
-  end)
-end
-
----@param args string[]|nil
----@return string
-local function join_args(args)
-  if not args then
-    return ''
-  end
-  return table.concat(args, ' ')
-end
-
----@param prompt string
----@param opts SendMessageOpts
-local function run_with_opts(prompt, opts)
-  return session_runtime.open(opts):and_then(function()
-    return require('opencode.services.messaging').send_message(prompt, opts)
-  end)
-end
-
 ---@param prompt string
 ---@param opts? SendMessageOpts
 function M.actions.run(prompt, opts)
   opts = vim.tbl_deep_extend('force', { new_session = false, focus = 'output' }, opts or {})
-  return run_with_opts(prompt, opts)
+  return require('opencode.services.messaging').send_message(prompt, opts)
 end
 
 ---@param prompt string
 ---@param opts? SendMessageOpts
 function M.actions.run_new_session(prompt, opts)
   opts = vim.tbl_deep_extend('force', { new_session = true, focus = 'output' }, opts or {})
-  return run_with_opts(prompt, opts)
+  return require('opencode.services.messaging').send_message(prompt, opts)
 end
 
 ---@param skill string|table
 ---@param prompt? string
-M.actions.run_skill = Promise.async(function(skill, prompt, invocation)
-  local messaging = require('opencode.services.messaging')
-  invocation = invocation or messaging.capture_submission()
-  local target = invocation.target
-  if not target.tab_id and not target.session then
-    local opened = session_runtime.open_skill_target():await()
-    if not opened then
-      return false
-    end
-    invocation.target = opened
-    if type(skill) == 'table' then
-      skill = skill.name
-    end
-  elseif
-    target.tab_id == state.active_session_tab
-    and (target.session and target.session.id) == (state.active_session and state.active_session.id)
-  then
-    session_runtime.open({ new_session = false, focus = 'output' }):await()
-  end
-  return messaging.run_skill(skill, prompt, invocation):await()
-end)
+function M.actions.run_skill(skill, prompt, invocation)
+  return require('opencode.services.messaging').run_skill(
+    skill,
+    prompt,
+    invocation,
+    { new_session = false, focus = 'output' }
+  )
+end
 
 ---@param debug_action string
 local function run_debug_action(debug_action)
@@ -341,13 +302,7 @@ M.actions.submit_input_prompt = Promise.async(function()
   if not input_content or input_content == '' then
     return
   end
-  ---@cast restore_unsent fun()
-  local function on_result(result)
-    if result == false then
-      restore_unsent()
-    end
-    return result
-  end
+  ---@cast restore_unsent fun(bound_id?:string)
 
   if input_content:match('^!') then
     execute_shell_command(input_content:sub(2))
@@ -356,25 +311,15 @@ M.actions.submit_input_prompt = Promise.async(function()
 
   local key = config.get_key_for_function('input_window', 'slash_commands') or '/'
   if input_content:match('^' .. key) then
-    local resolved, command, args = pcall(
-      require('opencode.commands.slash').resolve_input,
+    return require('opencode.commands.slash').execute_input(
       input_content,
-      function(skill, prompt, invocation)
-        return M.actions.run_skill(skill, prompt, invocation):and_then(on_result)
-      end
+      M.actions.run_skill,
+      restore_unsent,
+      M.actions.run_user_command
     )
-    if not resolved then
-      -- Resolution failed before any command could submit the input.
-      restore_unsent()
-      error(command, 0)
-    end
-    if command then
-      return command.fn(args)
-    end
-    return
   end
 
-  require('opencode.services.messaging').send_message(input_content):and_then(on_result):catch(function(err)
+  require('opencode.services.messaging').send_message(input_content, nil, restore_unsent):catch(function(err)
     require('opencode.log').notify('Error sending message: ' .. vim.inspect(err), vim.log.levels.ERROR)
   end)
   if config.ui.input.auto_hide and not input_window.is_hidden() then
@@ -409,41 +354,51 @@ function M.actions.mention_file()
   end)
 end
 
---- Runs a user-defined command by name.
----@param name string
----@param args? string[]
-M.actions.run_user_command = Promise.async(function(name, args)
-  window_handler.actions.open_input():await()
-  local user_commands = config_file.get_user_commands():await()
-  local command_cfg = user_commands and user_commands[name]
-  if not command_cfg then
-    vim.notify('Unknown user command: ' .. name, vim.log.levels.WARN)
-    return
-  end
-
-  local model = command_cfg.model or state.current_model
-  local agent = command_cfg.agent or state.current_mode
-
-  if command_cfg.agent then
-    local available_agents = config_file.get_opencode_agents():await()
-    if vim.tbl_contains(available_agents, agent) then
-      agent_model.switch_to_mode(agent)
-    end
-  end
-
+local function submit_command(turn, name, args, model, agent)
+  local arguments = args and table.concat(args, ' ') or ''
   local result = require('opencode.services.messaging')
     .send_user_command({
       command = name,
-      arguments = join_args(args),
-      model = model,
-      agent = agent,
-      variant = state.current_variant,
-    })
+      arguments = arguments,
+      model = model or turn.selected.model,
+      agent = agent or turn.selected.mode,
+      variant = turn.selected.variant,
+    }, turn)
     :await()
   if result ~= false then
-    schedule_slash_history(name, args)
+    vim.schedule(function()
+      history.write('/' .. name .. ' ' .. arguments)
+    end)
   end
-end)
+  return result
+end
+
+--- Runs a user-defined command by name.
+---@param name string
+---@param args? string[]
+function M.actions.run_user_command(name, args, invocation, get_user_commands)
+  local messaging = require('opencode.services.messaging')
+  local panel = not invocation and { new_session = false, focus = 'input', start_insert = true }
+  return messaging.with_command(invocation, function(turn)
+    local target = turn.target
+    if panel and turn.source.session and target.tab_id == state.active_session_tab then
+      window_handler.actions.open_input():await()
+    end
+    local user_commands = (get_user_commands or config_file.get_user_commands)(target):await()
+    local command_cfg = user_commands and user_commands[name]
+    if not command_cfg then
+      vim.notify('Unknown user command: ' .. name, vim.log.levels.WARN)
+      return false
+    end
+
+    local model, agent = command_cfg.model, command_cfg.agent
+    if agent then
+      agent_model.switch_to_mode(agent, target):await()
+    end
+
+    return submit_command(turn, name, args, model, agent)
+  end, panel)
+end
 
 function M.actions.first_message()
   require('opencode.ui.navigation').goto_first_message()
@@ -534,18 +489,11 @@ M.actions.review = Promise.async(function(args)
   end
 
   state.session.set_active(new_session)
-  window_handler.actions.open_input():await()
-  return require('opencode.services.messaging')
-    .send_user_command({
-      command = 'review',
-      arguments = join_args(args),
-      model = state.current_model,
-      agent = state.current_mode,
-      variant = state.current_variant,
-    })
-    :and_then(function()
-      schedule_slash_history('review', args)
-    end)
+  local messaging = require('opencode.services.messaging')
+  return messaging.with_command(nil, function(turn)
+    window_handler.actions.open_input():await()
+    return submit_command(turn, 'review', args)
+  end)
 end)
 
 M.actions.add_visual_selection = Promise.async(

@@ -9,6 +9,12 @@ local slash_registry = require('opencode.services.slash_registry')
 M.register_slash_command = slash_registry.register
 M.unregister_slash_command = slash_registry.unregister
 
+---@param provider OpencodeContextProvider
+function M.register_context_provider(provider)
+  require('opencode.context.providers').register(provider)
+  require('opencode.ui.context_bar').render()
+end
+
 ---Register a recipe-owned completion source.
 ---@param source CompletionSource
 function M.register_completion_source(source)
@@ -51,6 +57,7 @@ function M.setup(opts)
   -- Resolved before marking setup done so a bad recipe name can be fixed and setup retried.
   local recipes = require('opencode.recipes')
   local merged, loaded = recipes.resolve(opts)
+  table.insert(loaded, 1, require('opencode.context.derived_recipe'))
   setup_done = true
 
   -- Have to setup config first, especially before state as
@@ -58,7 +65,7 @@ function M.setup(opts)
   -- If state is require'd first then it will not get what may
   -- be set by the user
   local config = require('opencode.config')
-  config.setup(merged)
+  config.apply(merged or {} --[[@as OpencodeConfig]])
 
   require('opencode.ui.highlight').setup()
 

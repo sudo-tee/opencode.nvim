@@ -833,7 +833,7 @@ describe('opencode LSP completion', function()
       end)
     end)
 
-    describe('CompleteDonePre autocmd', function()
+    describe('CompleteDone autocmd', function()
       local completion
 
       before_each(function()
@@ -848,29 +848,35 @@ describe('opencode LSP completion', function()
       end)
 
       after_each(function()
-        vim.api.nvim_clear_autocmds({ event = 'CompleteDonePre', buffer = 0 })
+        vim.api.nvim_clear_autocmds({ group = 'OpencodeLspCompletion_0' })
       end)
 
       local function fire_autocmd(user_data)
         vim.v.completed_item = { user_data = user_data }
-        vim.api.nvim_exec_autocmds('CompleteDonePre', { buffer = 0 })
+        vim.api.nvim_exec_autocmds('CompleteDone', { buffer = 0 })
       end
 
-      it('sets _completion_done_handled to true when fired', function()
-        ls._completion_done_handled = false
-
-        fire_autocmd({
-          nvim = {
-            lsp = {
-              completion_item = {
-                data = { _opencode_item = { source_name = 'test', label = 'test', data = {} } },
-              },
-            },
-          },
-        })
-
-        assert.is_true(ls._completion_done_handled)
-      end)
+      if vim.fn.has('nvim-0.11') == 1 then
+        it('ignores a highlighted command discarded by typing or backspacing', function()
+          local item = { source_name = 'commands', label = '/agent' }
+          local data = { nvim = { lsp = { completion_item = { data = { _opencode_item = item } } } } }
+          local old, line = vim.bo.completeopt, vim.api.nvim_get_current_line()
+          vim.bo.completeopt = 'menu,menuone,noselect'
+          vim.keymap.set('i', '/', function()
+            vim.fn.complete(1, { { word = '/agent', user_data = data }, '/help' })
+          end, { buffer = true })
+          local handled = {}
+          for _, key in ipairs({ 'z', '<BS>', '<C-e>', '<C-y>' }) do
+            vim.api.nvim_set_current_line('')
+            vim.api.nvim_feedkeys(vim.keycode('i/<C-n>' .. key .. '<Esc>'), 'xt', false)
+            table.insert(handled, ls._completion_done_handled)
+          end
+          vim.keymap.del('i', '/', { buffer = true })
+          vim.bo.completeopt = old
+          vim.api.nvim_set_current_line(line)
+          assert.same({ false, false, false, true }, handled)
+        end)
+      end
 
       it('calls on_completion_done via nvim lsp user_data path', function()
         local on_complete_called = false
@@ -936,7 +942,7 @@ describe('opencode LSP completion', function()
 
       it('does not error when completed_item has no user_data', function()
         assert.has_no.errors(function()
-          vim.api.nvim_exec_autocmds('CompleteDonePre', { buffer = 0 })
+          vim.api.nvim_exec_autocmds('CompleteDone', { buffer = 0 })
         end)
       end)
 
@@ -953,7 +959,7 @@ describe('opencode LSP completion', function()
           end,
         })
 
-        -- Fire CompleteDonePre; this sets _completion_done_handled and calls on_complete once
+        -- CompleteDone handles the item before the client sends executeCommand.
         fire_autocmd({
           nvim = {
             lsp = {

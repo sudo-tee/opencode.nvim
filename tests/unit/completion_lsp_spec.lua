@@ -833,7 +833,7 @@ describe('opencode LSP completion', function()
       end)
     end)
 
-    describe('CompleteDonePre autocmd', function()
+    describe('CompleteDone autocmd', function()
       local completion
 
       before_each(function()
@@ -848,57 +848,43 @@ describe('opencode LSP completion', function()
       end)
 
       after_each(function()
-        vim.api.nvim_clear_autocmds({ event = 'CompleteDonePre', buffer = 0 })
+        vim.api.nvim_clear_autocmds({ group = 'OpencodeLspCompletion_0' })
       end)
 
       local function fire_autocmd(user_data)
         vim.v.completed_item = { user_data = user_data }
-        vim.api.nvim_exec_autocmds('CompleteDonePre', { buffer = 0 })
+        vim.api.nvim_exec_autocmds('CompleteDone', { buffer = 0 })
       end
 
-      it('sets _completion_done_handled to true when fired', function()
-        ls._completion_done_handled = false
+      it('runs a selected command only on acceptance, not when typing or backspacing', function()
+        local item = { source_name = 'commands', label = '/agent' }
+        local data = { nvim = { lsp = { completion_item = { data = { _opencode_item = item } } } } }
+        local actions = {}
+        completion.on_completion_done = function(selected)
+          table.insert(actions, selected)
+        end
 
-        fire_autocmd({
-          nvim = {
-            lsp = {
-              completion_item = {
-                data = { _opencode_item = { source_name = 'test', label = 'test', data = {} } },
-              },
-            },
-          },
-        })
-
-        assert.is_true(ls._completion_done_handled)
-      end)
-
-      it('calls on_completion_done via nvim lsp user_data path', function()
-        local on_complete_called = false
-        local received_item = nil
-        local original_item = { label = 'AutoItem', source_name = 'autocmd_source', data = {} }
-
-        completion.register_source({
-          name = 'autocmd_source',
-          priority = 1,
-          complete = function() end,
-          on_complete = function(item)
-            on_complete_called = true
-            received_item = item
-          end,
-        })
-
-        fire_autocmd({
-          nvim = {
-            lsp = {
-              completion_item = {
-                data = { _opencode_item = original_item },
-              },
-            },
-          },
-        })
-
-        assert.is_true(on_complete_called)
-        assert.are.same(original_item, received_item)
+        local line, completeopt = vim.api.nvim_get_current_line(), vim.o.completeopt
+        vim.o.completeopt = 'menu,menuone'
+        vim.keymap.set('i', '<F5>', function()
+          vim.fn.complete(1, { { word = '/agent', user_data = data }, '/help' })
+        end, { buffer = true })
+        local function finish(key)
+          vim.api.nvim_set_current_line('')
+          vim.api.nvim_feedkeys(vim.keycode('i<F5>' .. key .. '<Esc>'), 'xt', false)
+        end
+        if vim.fn.has('nvim-0.11') == 1 then
+          finish('z')
+          finish('<BS>')
+        end
+        finish('<C-e>')
+        local discarded = #actions
+        finish('<C-y>')
+        vim.keymap.del('i', '<F5>', { buffer = true })
+        vim.o.completeopt = completeopt
+        vim.api.nvim_set_current_line(line)
+        assert.equals(0, discarded)
+        assert.same({ item }, actions)
       end)
 
       it('calls on_completion_done via lsp.item user_data path', function()
@@ -936,7 +922,7 @@ describe('opencode LSP completion', function()
 
       it('does not error when completed_item has no user_data', function()
         assert.has_no.errors(function()
-          vim.api.nvim_exec_autocmds('CompleteDonePre', { buffer = 0 })
+          vim.api.nvim_exec_autocmds('CompleteDone', { buffer = 0 })
         end)
       end)
 
@@ -953,7 +939,7 @@ describe('opencode LSP completion', function()
           end,
         })
 
-        -- Fire CompleteDonePre; this sets _completion_done_handled and calls on_complete once
+        -- CompleteDone handles the item before the client sends executeCommand.
         fire_autocmd({
           nvim = {
             lsp = {

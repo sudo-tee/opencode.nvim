@@ -228,11 +228,16 @@ function M.start(bufnr)
   local config = M.create_config()
   local augroup = vim.api.nvim_create_augroup('OpencodeLspCompletion_' .. bufnr, { clear = true })
 
-  -- Handle completion done to trigger the action, some completion plugins do not trigger the command callback, so we use this as a fallback
-  vim.api.nvim_create_autocmd('CompleteDonePre', {
+  -- Some clients omit executeCommand. Only CompleteDone distinguishes acceptance
+  -- from typing past a selected item, which can leave v:completed_item populated.
+  vim.api.nvim_create_autocmd('CompleteDone', {
     group = augroup,
     buffer = bufnr,
     callback = function()
+      -- Neovim 0.10 does not report a reason.
+      if vim.v.event.reason and vim.v.event.reason ~= 'accept' then
+        return
+      end
       local completed_item = vim.v.completed_item
       if completed_item and completed_item.user_data then
         local data = vim.tbl_get(completed_item, 'user_data', 'nvim', 'lsp', 'completion_item', 'data')

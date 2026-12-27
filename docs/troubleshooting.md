@@ -38,6 +38,18 @@ credentials are wrong. `url` should not include the port. Raise
 
 ## Completion
 
+If typing `/` inserts the first command even with Blink's `preselect` and
+`auto_insert` disabled, check your `LspAttach` handlers. A handler that enables
+Neovim's built-in completion for every LSP client can open a second menu.
+When using Blink, skip that call for the OpenCode input buffer:
+
+```lua
+-- Inside your existing LspAttach callback
+if vim.bo[args.buf].filetype ~= 'opencode' then
+  vim.lsp.completion.enable(true, args.data.client_id, args.buf, { autotrigger = true })
+end
+```
+
 If completion pops up too often, see the
 [quiet Blink recipe](recipes/quiet-blink.md).
 

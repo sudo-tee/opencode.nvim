@@ -57,6 +57,52 @@ describe('visual selection buffer ownership', function()
     assert.equals('v', vim.fn.mode())
   end)
 
+  describe('explicit commands', function()
+    local context = require('opencode.context')
+    local stub = require('luassert.stub')
+    local saved_context, notify
+
+    before_each(function()
+      saved_context = context.snapshot()
+      context.clear_selections()
+      notify = stub(vim, 'notify')
+      state.ui.set_current_code_buf(create_buffer('/tmp/opencode/selection-code.md', '', '# Heading'))
+    end)
+
+    after_each(function()
+      notify:revert()
+      context.restore(saved_context)
+    end)
+
+    it('adds a selection from a file the panel has not tracked yet', function()
+      local path = vim.fn.getcwd() .. '/README.md'
+      create_buffer(path, '', '# Other')
+      vim.cmd('normal! V')
+
+      assert.is_true(context.add_visual_selection())
+
+      local selections = context.get_context().selections
+      assert.equals(1, #selections)
+      assert.equals(path, selections[1].file.path)
+      assert.equals('1, 1', selections[1].lines)
+    end)
+
+    it('formats a selection inline from a file the panel has not tracked yet', function()
+      local path = vim.fn.getcwd() .. '/README.md'
+      create_buffer(path, '', '# Other')
+      vim.cmd('normal! V')
+
+      assert.equals(('**`%s`**\n\n```\n# Other\n```'):format(path), context.build_inline_selection_text())
+    end)
+
+    it('formats a selection inline from a non-file buffer', function()
+      create_buffer('selection-scratch', 'nofile', 'scratch')
+      vim.cmd('normal! V')
+
+      assert.equals('```\nscratch\n```', context.build_inline_selection_text())
+    end)
+  end)
+
   it('keeps legitimate single-character selections in the code buffer', function()
     local code_buf = create_buffer('/tmp/opencode/selection-code.md', '', '# Heading')
     state.ui.set_current_code_buf(code_buf)

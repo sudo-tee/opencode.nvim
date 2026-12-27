@@ -87,18 +87,19 @@ describe('review comment context', function()
     end
     local captured = context.format_message('Please review'):wait()
     base.get_current_buf = original
-    assert.equals(1, #captured.context)
-    local payload = vim.json.decode(captured.context[1].text)
-    assert.equals('review-comment', payload.context_type)
-    assert.equals('missing_file', payload.comments[1].current.status)
-    assert.equals('removed', payload.comments[1].code)
-    assert.equals('before', payload.comments[1].side)
-    assert.equals(context.review_comment_reference(comment.id), payload.comments[1].reference)
-    assert.equals('3-3', payload.comments[1].lines)
-    assert.is_nil(payload.snapshot)
-    assert.is_nil(payload.diff)
-    assert.is_nil(payload.context_before)
-    assert.is_true(#captured.context[1].text < 400)
+    assert.same({}, captured.context)
+    assert.equals(
+      table.concat({
+        'Please review',
+        'Review comments on a session diff snapshot. '
+          .. 'Locate the code by content, not by line number, and check code that changed since before acting.',
+        ('**%s** `/nonexistent/review.lua` lines 3-3 (before)'):format(context.review_comment_reference(comment.id)),
+        'Restore this',
+        '```lua\nremoved\n```',
+        'The file could not be read.',
+      }, '\n\n'),
+      captured.text
+    )
     assert.equals('turn', context.get_review_comments()[1].from)
   end)
 
@@ -137,16 +138,61 @@ describe('review comment context', function()
       return nil, nil
     end
     local config = { review_comments = { enabled = false } }
-    local mentioned = context.format_message(context.review_comment_reference(first.id), config):wait()
-    local partial = context.format_message(context.review_comment_reference(first.id) .. '0', config):wait()
+    local reference = context.review_comment_reference(first.id)
+    local mentioned = context.format_message(reference, config):wait()
+    local partial = context.format_message(reference .. '0', config):wait()
     base.get_current_buf = original
 
-    assert.equals(1, #mentioned.context)
-    local payload = vim.json.decode(mentioned.context[1].text)
-    assert.equals(1, #payload.comments)
-    assert.equals('First comment', payload.comments[1].comment)
-    assert.equals(context.review_comment_reference(first.id), payload.comments[1].reference)
-    assert.same({}, partial.context)
+    assert.is_truthy(mentioned.text:find('**' .. reference .. '**', 1, true))
+    assert.is_truthy(mentioned.text:find('First comment', 1, true))
+    assert.is_nil(mentioned.text:find('Second comment', 1, true))
+    assert.equals(reference .. '0', partial.text)
+  end)
+
+  it('includes the current code when the reviewed code changed', function()
+    local path = vim.fn.tempname() .. '.lua'
+    vim.fn.writefile({ 'before', 'changed ``` code', 'after' }, path)
+    local item = {
+      id = 0,
+      file = path,
+      side = 'after',
+      start_line = 2,
+      end_line = 2,
+      code = 'reviewed ``` code',
+      comment = 'Check',
+      session_id = 'session',
+      context_before = { 'before' },
+      context_after = { 'after' },
+      anchor_side_line = 2,
+    }
+    state.session.set_active({ id = 'session' })
+    context.add_review_comment(item)
+    local base = require('opencode.context.base_context')
+    local original = base.get_current_buf
+    base.get_current_buf = function()
+      return nil, nil
+    end
+    local modified = context.format_message('Review'):wait()
+    vim.fn.writefile({ 'before', 'after' }, path)
+    local deleted = context.format_message('Review'):wait()
+    vim.fn.writefile({ 'new', 'before', item.code, 'after' }, path)
+    local moved = context.format_message('Review'):wait()
+    vim.fn.writefile({ 'unrelated' }, path)
+    local removed = context.format_message('Review'):wait()
+    base.get_current_buf = original
+    vim.fn.delete(path)
+
+    local reviewed = '````lua\nreviewed ``` code\n````'
+    local function assert_ends_with(expected, text)
+      assert.equals(expected, text:sub(-#expected))
+    end
+    assert_ends_with(
+      reviewed .. '\n\nThe file now has this instead, at lines 2-2:\n\n````lua\nchanged ``` code\n````',
+      modified.text
+    )
+    assert_ends_with(reviewed .. '\n\nThis code is no longer in the file. It was before line 2.', deleted.text)
+    assert_ends_with(reviewed .. '\n\nThis code is now at lines 3-3.', moved.text)
+    assert_ends_with(reviewed .. '\n\nThis code is no longer in the file.', removed.text)
   end)
 
   it('omits redundant current code and status when reviewed code is unchanged', function()
@@ -173,12 +219,11 @@ describe('review comment context', function()
     local captured = context.format_message('Review'):wait()
     base.get_current_buf = original
     vim.fn.delete(path)
-    local payload = vim.json.decode(captured.context[1].text)
-    assert.is_nil(payload.comments[1].current)
-    assert.equals('stable', payload.comments[1].code)
+    local expected = 'Good\n\n```lua\nstable\n```'
+    assert.equals(expected, captured.text:sub(-#expected))
   end)
 
-  it('sends multiple comments on the same file with one path and instruction', function()
+  it('sends multiple comments in the prompt with one instruction', function()
     local path = '/nonexistent/review.lua'
     state.session.set_active({ id = 'session' })
     for index = 1, 2 do
@@ -203,17 +248,12 @@ describe('review comment context', function()
     end
     local captured = context.format_message('Review'):wait()
     base.get_current_buf = original
-    assert.equals(1, #captured.context)
-    local payload = vim.json.decode(captured.context[1].text)
-    assert.equals(path, payload.file)
-    assert.equals(2, #payload.comments)
-    assert.same({ 'Comment 1', 'Comment 2' }, { payload.comments[1].comment, payload.comments[2].comment })
-    assert.is_nil(captured.context[1].source.range)
-    local _, occurrences = captured.context[1].text:gsub('Session diff snapshot', '')
+    assert.same({}, captured.context)
+    local first = assert(captured.text:find('Comment 1\n\n```lua\nline 1\n```', 1, true))
+    local second = assert(captured.text:find('Comment 2\n\n```lua\nline 2\n```', 1, true))
+    assert.is_true(first < second)
+    local _, occurrences = captured.text:gsub('session diff snapshot', '')
     assert.equals(1, occurrences)
-    local json_text = captured.context[1].text:gsub('\\/', '/')
-    local _, path_occurrences = json_text:gsub(vim.pesc(path), '')
-    assert.equals(1, path_occurrences)
   end)
 
   it('skips automatic current file only when a review comment on that file is sent', function()
@@ -269,11 +309,11 @@ describe('review comment context', function()
     vim.fn.delete(path)
 
     assert.same({}, with_comment.files)
-    assert.equals('review_comment', with_comment.context[1].source.kind)
+    assert.is_truthy(with_comment.text:find('Check this', 1, true))
     assert.equals(1, #without_comment.files)
-    assert.same({}, without_comment.context)
+    assert.equals('Review', without_comment.text)
     assert.equals(1, #other_file.files)
-    assert.equals('review_comment', other_file.context[1].source.kind)
+    assert.is_truthy(other_file.text:find('Check this', 1, true))
   end)
 end)
 

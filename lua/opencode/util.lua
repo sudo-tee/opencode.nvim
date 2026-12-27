@@ -570,6 +570,19 @@ function M.get_markdown_language(filename)
   return language
 end
 
+---Wrap code in a Markdown fence longer than any backtick run inside it.
+---@param code string
+---@param language string
+---@return string
+function M.fence_code(code, language)
+  local length = 3
+  for run in code:gmatch('`+') do
+    length = math.max(length, #run + 1)
+  end
+  local fence = string.rep('`', length)
+  return ('%s%s\n%s\n%s'):format(fence, language, code, fence)
+end
+
 function M.strdisplaywidth(str)
   local str = str:gsub('%%#.-#', ''):gsub('%%[%*]', '')
   return vim.fn.strdisplaywidth(str)

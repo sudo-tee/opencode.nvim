@@ -27,11 +27,6 @@ function M.apply_message_update(tab_id, update)
   end
 end
 
-local function active_session_fact()
-  local observation = state.session.active_observation()
-  return observation and observation:read().session or nil
-end
-
 ---Apply a selected model and remember it as the active mode's override.
 ---@param provider string
 ---@param model string
@@ -142,18 +137,28 @@ end
 --- Apply mode and resolve its associated model from config.
 --- No session guards; callers are responsible for validation.
 ---@param mode string
-local apply_mode = Promise.async(function(mode)
+local apply_mode = Promise.async(function(mode, target)
+  if target and not state.session.in_foreground(target) then
+    return
+  end
   state.model.set_mode(mode)
-  local opencode_config = config_file.get_opencode_config():await() --[[@as OpencodeConfigFile]]
+  local opencode_config = config_file.get_opencode_config(target):await() --[[@as OpencodeConfigFile]]
 
+  if target and not state.session.in_foreground(target) then
+    return
+  end
   local model = state.user_mode_model_map[mode] or configured_model(opencode_config, mode)
   if model then
     state.model.set_model(model)
   end
 end)
 
-M.switch_to_mode = Promise.async(function(mode)
-  local session = active_session_fact()
+M.switch_to_mode = Promise.async(function(mode, target)
+  if target and not state.session.in_foreground(target) then
+    return false
+  end
+  local observation = state.session.active_observation()
+  local session = observation and observation:read().session
   if session and session.parentID then
     log.notify('Cannot switch agent in child session', vim.log.levels.WARN)
     return false
@@ -164,17 +169,20 @@ M.switch_to_mode = Promise.async(function(mode)
     return false
   end
 
-  local available_agents = config_file.get_opencode_agents():await()
+  local available_agents = config_file.get_opencode_agents(target):await()
 
   if not vim.tbl_contains(available_agents, mode) then
-    log.notify(
-      string.format('Invalid mode "%s". Available modes: %s', mode, table.concat(available_agents, ', ')),
-      vim.log.levels.ERROR
-    )
+    -- A command may specify a subagent that is not a selectable panel mode.
+    if not target then
+      log.notify(
+        string.format('Invalid mode "%s". Available modes: %s', mode, table.concat(available_agents, ', ')),
+        vim.log.levels.ERROR
+      )
+    end
     return false
   end
 
-  apply_mode(mode):await()
+  apply_mode(mode, target):await()
   return true
 end)
 
@@ -296,9 +304,11 @@ end
 ---@param connection OpencodeV1Connection|OpencodeV2Connection
 ---@param location OpencodeLocation
 ---@param choices OpencodeCreationChoices
+---@param mapping? OpencodePathMapping
 ---@return OpencodeSessionSelection
-M.resolve_session_selection = Promise.async(function(connection, location, choices)
-  local target = { connection = connection, location = location }
+M.resolve_session_selection = Promise.async(function(connection, location, choices, mapping)
+  mapping = mapping or util.capture_path_map()
+  local target = { connection = connection, location = location, mapping = mapping }
   local mode = primary_mode(choices.mode, choices.default_mode, config_file.get_opencode_agents(target):await())
   if not mode then
     error('Cannot resolve session agent')
@@ -312,9 +322,7 @@ M.resolve_session_selection = Promise.async(function(connection, location, choic
   end
   if not model then
     model = catalog_default(
-      connection.operations
-        .get_model_catalog(connection, location, util.apply_path_map, util.apply_reverse_path_map)
-        :await()
+      connection.operations.get_model_catalog(connection, location, mapping.to_server, mapping.to_host):await()
     )
   end
   local variant = choices.variant

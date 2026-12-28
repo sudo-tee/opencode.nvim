@@ -70,10 +70,10 @@
 ---@field diff_session fun(connection: OpencodeV2Connection, session_id: string, from?: string, to?: string, reverse_path_map?: OpencodeV2PathMap): Promise<OpencodeV2FileDiff[]>
 ---@field set_session_agent fun(connection: OpencodeV2Connection, session_id: string, agent: string): Promise<boolean>
 ---@field set_session_model fun(connection: OpencodeV2Connection, session_id: string, model: OpencodeV2ModelInput): Promise<boolean>
----@field send_command fun(connection: OpencodeV2Connection, session_id: string, location: OpencodeLocation?, input: OpencodeV2CommandInput): Promise<boolean>
----@field submit fun(connection: OpencodeV2Connection, session_id: string, input: OpencodeV2SubmitInput, path_map?: OpencodeV2PathMap, reverse_path_map?: OpencodeV2PathMap): Promise<OpencodeV2Admission>
+---@field send_command fun(connection: OpencodeV2Connection, session_id: string, location: OpencodeLocation?, input: OpencodeV2CommandInput, dispatch?:OpencodeV2Dispatch): Promise<boolean>
+---@field submit fun(connection: OpencodeV2Connection, session_id: string, input: OpencodeV2SubmitInput, path_map?: OpencodeV2PathMap, reverse_path_map?: OpencodeV2PathMap, dispatch?: OpencodeV2Dispatch): Promise<OpencodeV2Admission|false>
 ---@field interrupt fun(connection: OpencodeV2Connection, session_id: string): Promise<boolean>
----@field activate_skill fun(connection: OpencodeV2Connection, session_id: string, skill_id: string): Promise<boolean>
+---@field activate_skill fun(connection: OpencodeV2Connection, session_id: string, skill_id: string, dispatch?: fun():boolean): Promise<boolean>
 ---@field list_permissions OpencodeV2LocationListOperation
 ---@field reply_permission fun(connection: OpencodeV2Connection, session_id: string, request_id: string, answer: OpencodeV2PermissionReply): Promise<boolean>
 ---@field list_questions OpencodeV2LocationListOperation
@@ -228,7 +228,7 @@
 
 ---@class OpencodeV2ContextInput
 ---@field text string
----@field source {kind: 'selection'|'diagnostics'|'cursor'|'buffer'|'git_diff', file_name?: string, range?: string}
+---@field source {kind: 'provider'|'selection'|'review_comment'|'diagnostics'|'cursor'|'buffer'|'git_diff', file_name?: string, range?: string}
 
 ---@class OpencodeV2FileInput
 ---@field media_type string
@@ -299,7 +299,7 @@
 ---@field data table Native payload; route validates envelope once, handlers validate variants
 ---@field id? string
 
----@alias OpencodeV2EventHandler fun(observation: OpencodeV2Observation, event: OpencodeV2Event, data: table): false|'terminal'|nil
+---@alias OpencodeV2EventHandler fun(observation: OpencodeV2Observation, event: OpencodeV2Event, data: table): false|nil
 
 ---An older page being fetched; callers asking for the same page share `promise`.
 ---@class OpencodeV2OlderPage
@@ -322,13 +322,11 @@
 ---@field _v2_inbox_terminal table<string, table|nil>
 ---@field _v2_permission_terminal table<string, {answer: string}|nil>
 ---@field _v2_question_terminal table<string, {status: string, answers?: OpencodeV2FormAnswers}|nil>
----@field submit fun(self: OpencodeV2Observation, input: OpencodeV2SubmitInput, selected?: {mode?: string, model?: string, variant?: string}, on_input_id?: fun(id: string)): Promise<OpencodeSubmission>
----@field activate_skill fun(self: OpencodeV2Observation, skill_id: string): Promise<boolean>
+---@field submit fun(self: OpencodeV2Observation, input: OpencodeV2SubmitInput, selected?: {mode?: string, model?: string, variant?: string}, on_input_id?: fun(id: string), dispatch?: OpencodeV2Dispatch): Promise<OpencodeSubmission|false>
+---@field activate_skill fun(self: OpencodeV2Observation, skill_id: string, dispatch?: fun():boolean): Promise<boolean>
 ---@field load_older fun(self: OpencodeV2Observation): Promise<nil>
 ---@field load_complete_history fun(self: OpencodeV2Observation): Promise<nil>
 ---@field interrupt fun(self: OpencodeV2Observation): Promise<boolean>
----@field revert_message fun(self: OpencodeV2Observation, message_id: string, unused?: any, reverse_path_map?: OpencodeV2PathMap): Promise<SessionRevertInfo>
----@field unrevert_messages fun(self: OpencodeV2Observation): Promise<boolean>
 ---@field reply_permission fun(self: OpencodeV2Observation, request_id: string, answer: OpencodeV2PermissionAnswer): Promise<boolean>
 ---@field reply_question fun(self: OpencodeV2Observation, request_id: string, answers: OpencodeV2FormAnswers): Promise<boolean>
 ---@field reject_question fun(self: OpencodeV2Observation, request_id: string): Promise<boolean>

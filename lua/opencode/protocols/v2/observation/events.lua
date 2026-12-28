@@ -302,7 +302,6 @@ end
 ---@param observation OpencodeV2Observation
 session_handlers['session.deleted'] = function(observation)
   observation:read().sync.session = lifecycle.sync_error('session_deleted', 'session was deleted')
-  return 'terminal'
 end
 
 ---@param observation OpencodeV2Observation
@@ -392,7 +391,8 @@ local function apply_event(observation, event, route)
   if result == false then
     return false
   end
-  if result ~= 'terminal' then
+  -- Session deltas update fields; only the snapshot establishes complete metadata.
+  if resource ~= 'session' then
     observation:read().sync[resource] = { state = 'current' }
   end
   return true

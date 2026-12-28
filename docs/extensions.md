@@ -84,6 +84,40 @@ the command and returns whether it existed.
 
 See [Worktree sessions](recipes/worktree.md) for a practical command.
 
+## Context providers
+
+In a recipe's `setup(opencode)`, register a unique name for main-chat context:
+
+```lua
+opencode.register_context_provider({
+  name = 'release_target',
+  collect = function(ctx, opts)
+    if ctx.cwd ~= '/work/mobile' then return {} end
+    return { { text = 'Release target: Android 16' } }
+  end,
+})
+```
+
+Providers default to on. Disable with `#` or `context.providers.release_target.enabled = false`.
+`collect` must return immediately. Return a list, or `nil` if the source could not
+be observed. For asynchronous work, return a `require('opencode.promise')` Promise
+instead of calling `:await()` inside `collect`. All collectors share one second
+per submission. Failed or late sources are reported and omitted.
+
+Set `empty_message` on a provider to report when its results change from nonempty
+to empty. The plugin sends that text once, after a successful empty collection.
+Returning `nil`, disabling the provider, failing or timing out never reports a clear.
+
+`ctx.ranges` contains the active visual range at submission. Otherwise it lists
+pending selections in the current file, or `{}` if there are none. Each range
+has one-based, inclusive `start` and `stop` lines. Read optional `ctx.buf` and
+`ctx.win` before starting async work. `ctx.cwd` is the chat directory or, if
+unbound, the invocation directory. `ctx.session_id` is nil before binding or
+restoration. `opts` holds this provider's settings (command > tab > config).
+
+Return `{ text = snapshot, source = label }` (label optional) or `{ source = absolute_path }`
+for a file. Either accepts a `comment`.
+
 ## Completion sources
 
 Recipes can add completion sources without modifying built-in sources or the
@@ -267,12 +301,10 @@ formatter. For complete formatters covering `pty_spawn` and `pty_read`, see the
 
 ## Prompt guard
 
-`prompt_guard(file_paths)` must return a boolean. In the main chat, the list
-contains explicitly attached files and the current file when `current_file`
-is enabled. The callback receives each distinct path as attached. For example,
-attaching `/tmp/x` on macOS does not change the callback argument to
-`/private/tmp/x`. To match a file under any symlink, resolve both the incoming
-path and the configured path before comparing them.
+`prompt_guard(file_paths)` must return a boolean. Main chat checks explicit files,
+provider file references and the enabled current file, even if a snapshot replaces
+the attachment. The list includes each distinct original and resolved host path
+once. For example, it can contain both `/tmp/x` and `/private/tmp/x` on macOS.
 
 ```lua
 require('opencode').setup({
@@ -283,17 +315,13 @@ require('opencode').setup({
 })
 ```
 
-Main chat checks the paths captured for the submission, before an excerpt can
-replace its whole-file attachment. V2 skill activation without a prompt checks
-its captured paths before creating a session. The context bar and the
-input-focus check on open use the current chat context.
+V2 skill activation without a prompt also checks paths before creating a session.
+The bar reports the last denial. Opening the panel does not run the guard.
 Returning `false` denies submission or activation; an error or non-boolean
 return does the same and reports why. Quick chat checks only the target buffer's
 name as Neovim supplies it, or an empty list for an unnamed buffer.
 
-The example only matches that exact directory, not its subdirectories. The
-guard only controls what Neovim sends; it does not limit what the agent can
-read. Use OpenCode permissions for that.
+This example matches only the exact directory. Use OpenCode permissions to limit agent reads.
 
 ## Server events as User autocmds
 

@@ -436,7 +436,7 @@ describe('opencode.commands.handlers', function()
 
     session_runtime.list_sessions_by_scope = orig_list
     require('opencode.services.session_runtime').select_session = orig_switch
-    assert.equal('s3', switched_to)
+    assert.equal('s3', switched_to.id)
   end)
 
   it('navigate backward + direct switches to older session', function()
@@ -468,7 +468,7 @@ describe('opencode.commands.handlers', function()
 
     session_runtime.list_sessions_by_scope = orig_list
     require('opencode.services.session_runtime').select_session = orig_switch
-    assert.equal('s1', switched_to)
+    assert.equal('s1', switched_to.id)
   end)
 
   it('navigate forward + wrap: newest session wraps to oldest', function()
@@ -500,7 +500,7 @@ describe('opencode.commands.handlers', function()
 
     session_runtime.list_sessions_by_scope = orig_list
     require('opencode.services.session_runtime').select_session = orig_switch
-    assert.equal('s1', switched_to) -- wrap to oldest
+    assert.equal('s1', switched_to.id) -- wrap to oldest
   end)
 
   it('navigate backward + wrap: oldest session wraps to newest', function()
@@ -532,7 +532,7 @@ describe('opencode.commands.handlers', function()
 
     session_runtime.list_sessions_by_scope = orig_list
     require('opencode.services.session_runtime').select_session = orig_switch
-    assert.equal('s3', switched_to) -- wrap to newest
+    assert.equal('s3', switched_to.id) -- wrap to newest
   end)
 
   it('navigate forward + no-wrap + empty_policy=notify notifies at newest', function()
@@ -698,25 +698,69 @@ describe('opencode.commands.handlers', function()
     assert.equal('child-session', opened_id)
   end)
 
-  it('routes redo through the Observation so successful actions update rendered state', function()
+  it('invalidates only the session whose history changed after compaction or redo', function()
     local state = require('opencode.state')
     local Promise = require('opencode.promise')
     local active_session = state.active_session
     local active_connection = state.opencode_server
-    local observation = activate_session(state, { id = 'session-redo', revert = { messageID = 'user-1' } }, {
-      { id = 'user-1', kind = 'user', content = {} },
-      { id = 'assistant-1', kind = 'assistant', content = {} },
-      { id = 'user-2', kind = 'user', content = {} },
-    })
+    local config = require('opencode.config')
+    local model, map = state.current_model, config.server.path_map
+    local host = vim.fn.getcwd()
+    local native = host .. '/remote'
+    config.server.path_map = native
+    local observation = activate_session(
+      state,
+      { id = 'A', location = { directory = native }, revert = { messageID = 'user-1' } },
+      {
+        { id = 'user-1', kind = 'user', content = {} },
+        { id = 'assistant-1', kind = 'assistant', content = {} },
+        { id = 'user-2', kind = 'user', content = {} },
+      }
+    )
     local reverted
     function observation:revert_message(message_id)
       reverted = message_id
       return Promise.new():resolve({ messageID = message_id })
     end
 
-    require('opencode.commands.handlers.session').actions.redo()
-
+    state.session.set_active({ id = 'A', location = { directory = host } })
+    state.model.set_model('test/model')
+    local connection = state.opencode_server
+    connection.operations.summarize_session = require('opencode.protocols.v1.operations').summarize_session
+    local queries, notices = {}, {}
+    local request = stub(require('opencode.transport'), 'request', function(_, req)
+      queries[#queries + 1] = vim.uri_decode(req.query)
+      return Promise.new():resolve({ status = 200, body = vim.json.encode(#queries == 2) })
+    end)
+    local notify = stub(vim, 'notify', function(text)
+      notices[#notices + 1] = text
+    end)
+    local actions = require('opencode.commands.handlers.session').actions
+    state.context.set_accepted(connection, 'A', { file = 'old' })
+    state.context.set_accepted(connection, 'B', { file = 'other' })
+    actions.compact_session()
+    assert.is_true(vim.wait(500, function()
+      return #notices == 1
+    end))
+    assert.matches('declined', notices[1])
+    assert.same({ file = 'old' }, state.context.accepted('A'))
+    actions.compact_session({ id = 'B', location = { directory = host .. '/elsewhere' } })
+    assert.is_true(vim.wait(500, function()
+      return #notices == 2
+    end))
+    assert.matches('successfully', notices[2])
+    assert.is_nil(state.context.accepted('B'))
+    assert.same({ file = 'old' }, state.context.accepted('A'))
+    actions.redo()
+    assert.is_true(vim.wait(500, function()
+      return state.context.accepted('A') == nil
+    end))
     assert.equals('user-2', reverted)
+    assert.same({ 'directory=' .. native, 'directory=' .. native .. '/elsewhere' }, queries)
+    notify:revert()
+    request:revert()
+    config.server.path_map = map
+    state.model.set_model(model)
     state.jobs.set_server(active_connection)
     state.session.set_active(active_session)
   end)

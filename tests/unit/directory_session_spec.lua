@@ -64,14 +64,28 @@ describe('directory-bound session API', function()
   end)
 
   it('restores each tab directory and creates subsequent sessions there', function()
+    config.server.path_map = function(path)
+      return '/remote' .. path
+    end
     runtime.open_session({ directory = directory, new = true, title = 'first' }):wait()
     local first = state.session_tabs.current()
     runtime.open_session({ directory = vim.fn.getcwd(), new = true, title = 'second' }):wait()
     runtime.switch_session_tab(first.id):wait()
     assert.equal(directory, state.current_cwd)
+    connection.operations.create_session = require('opencode.protocols.v1.operations').create_session
+    local request = stub(require('opencode.transport'), 'request', function(_, req)
+      assert.equal('directory=/remote' .. directory, vim.uri_decode(req.query))
+      return Promise.new():resolve({
+        status = 200,
+        body = vim.json.encode({ id = vim.json.decode(req.body).title, directory = '/remote' .. directory }),
+      })
+    end)
     local next_session = runtime.create_new_session('next'):wait()
     assert.equal(directory, next_session.location.directory)
     runtime.open_session_tab('third'):wait()
+    request:revert()
+    assert.equal(directory, state.active_session.location.directory)
+    assert.equal('/remote' .. directory, state.session.active_observation():read().session.location.directory)
     assert.equal(directory, state.current_cwd)
     assert.equal(directory, state.session_tabs.current().bound_directory)
   end)
@@ -124,22 +138,33 @@ describe('directory-bound session API', function()
   end)
 
   it('accepts mapped explicit sessions but rejects another server directory', function()
-    local server_directory = '/server/worktree'
-    config.server.path_map = function(path)
-      return path == directory and server_directory or path
-    end
-    connection.operations.get_session = function(_, id)
-      return Promise.new():resolve({ id = id, directory = server_directory .. '/.', time = { updated = 1 } })
-    end
+    local remote = vim.fn.getcwd() .. '/remote'
+    config.server.path_map = remote
+    connection.operations.get_session = require('opencode.protocols.v1.operations').get_session
+    local returned = remote .. '/tests'
+    local request = stub(require('opencode.transport'), 'request', function(_, req)
+      assert.equal('directory=' .. remote .. '/tests', vim.uri_decode(req.query))
+      return Promise.new()
+        :resolve({ status = 200, body = vim.json.encode({ id = req.path:match('[^/]+$'), directory = returned }) })
+    end)
     assert.equal('mapped', runtime.open_session({ directory = directory, session_id = 'mapped' }):wait().id)
-    server_directory = '/server/other'
-    config.server.path_map = function(path)
-      return path == directory and '/server/worktree' or path
-    end
-    assert.is_false(pcall(function()
+    returned = remote .. '/remote/tests'
+    local ok, err = pcall(function()
       runtime.open_session({ directory = directory, session_id = 'other' }):wait()
-    end))
-    assert.equal(1, #state.session_tabs.list())
+    end)
+    assert.is_false(ok)
+    assert.matches('Session belongs to a different directory:', tostring(err), 1, true)
+    config.server.path_map = function(path)
+      return path == directory and remote .. '/tests' or path
+    end
+    returned = remote .. '/tests/.'
+    assert.equal('one-way', runtime.open_session({ directory = directory, session_id = 'one-way' }):wait().id)
+    runtime.switch_session('one-way'):wait()
+    local target = state.session.submission_target()
+    assert.equal(directory, target.location.directory)
+    assert.equal(remote .. '/tests', target.server_directory)
+    request:revert()
+    assert.equal(2, #state.session_tabs.list())
   end)
 
   it('reuses normalized local sessions returned by a reverse path map', function()

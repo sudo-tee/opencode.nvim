@@ -1,65 +1,103 @@
 local assert = require('luassert')
 local stub = require('luassert.stub')
-local base_context = require('opencode.context.base_context')
 local Promise = require('opencode.promise')
+local state = require('opencode.state')
+local runtime = require('opencode.services.session_runtime')
+local commands = require('opencode.commands.handlers.workflow').command_defs
+local support = require('tests.unit.services_spec_support')
 
-describe('Git diff context', function()
-  local system
-  local enabled = { git_diff = { enabled = true } }
-
-  before_each(function()
-    system = stub(Promise, 'system')
-  end)
-
-  after_each(function()
-    system:revert()
-  end)
-
-  it('does not run Git when disabled', function()
-    assert.is_nil(base_context.get_git_diff({ git_diff = { enabled = false } }):wait())
-    assert.stub(system).was_not_called()
-  end)
-
-  it('returns staged changes', function()
-    system.returns(Promise.new():resolve({ stdout = 'staged diff' }))
-    assert.equals('staged diff', base_context.get_git_diff(enabled):wait())
-    assert.stub(system).was_called_with({ 'git', 'diff', '--cached', '--minimal' }, { cwd = vim.fn.getcwd() })
-  end)
-
-  it('returns nil for an empty diff', function()
-    system.returns(Promise.new():resolve({ stdout = '' }))
-    assert.is_nil(base_context.get_git_diff(enabled):wait())
-  end)
-
-  it('returns nil when Git rejects', function()
-    system.returns(Promise.new():reject({ code = 129, stderr = 'not a git repository' }))
-    assert.is_nil(base_context.get_git_diff(enabled):wait())
-  end)
-
-  it('returns nil when Git cannot start', function()
-    system.invokes(function()
-      error('Git executable not found')
+describe('Git diff context on disk', function()
+  it('rejects a failed Git query with its diagnostic', function()
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, 'p')
+    local ok, err = pcall(function()
+      return require('opencode.context.base_context').staged_diff(dir):wait()
     end)
-    assert.is_nil(base_context.get_git_diff(enabled):wait())
+    vim.fn.delete(dir, 'rf')
+    assert.is_false(ok)
+    assert.not_equals('', err.stderr)
   end)
 end)
 
-describe('Git diff context outside a repository', function()
-  local cwd, directory
+describe('git_diff command destinations', function()
+  local cwd, root, connection, previous_connection, open, a, b
+  local expected, git_env
 
   before_each(function()
-    cwd = vim.fn.getcwd()
-    directory = '/tmp/opencode/git-diff-' .. vim.uv.hrtime()
-    vim.fn.mkdir(directory, 'p')
-    vim.fn.chdir(directory)
+    cwd, root = vim.fn.getcwd(), vim.fn.tempname()
+    expected = {}
+    git_env = { vim.env.GIT_DIR, vim.env.GIT_WORK_TREE, vim.env.GIT_INDEX_FILE }
+    previous_connection = state.opencode_server
+    connection = support.mock_connection()
+    connection.protocol = 'v2'
+    local tabs = state.session_tabs
+    local function create(name, driver)
+      local dir = root .. '/' .. name
+      vim.fn.mkdir(dir, 'p')
+      dir = vim.fn.resolve(dir)
+      local function git(...)
+        local result = vim.system({ 'git', ... }, { cwd = dir, clear_env = true, env = { PATH = vim.env.PATH } }):wait()
+        assert.equals(0, result.code, result.stderr)
+        return result.stdout
+      end
+      git('init', '-q')
+      vim.fn.writefile({ 'staged in ' .. name }, dir .. '/note')
+      git('add', 'note')
+      expected[name] = git('diff', '--cached', '--minimal', '--no-ext-diff', '--no-textconv')
+      assert.matches('+staged in ' .. name, expected[name], 1, true)
+      vim.fn.writefile({ 'unstaged edit' }, dir .. '/note')
+      if driver == 'diff.probe.textconv' then
+        vim.fn.writefile({ 'note diff=probe' }, dir .. '/.gitattributes')
+      end
+      git('config', driver, 'missing-opencode-driver')
+      return tabs.create({ id = name, location = { directory = dir } })
+    end
+    a, b = create('bound', 'diff.external'), create('editor', 'diff.probe.textconv')
+    a.bound_directory, a.session_locked = a.active_session.location.directory, true
+    tabs.activate(a)
+    vim.fn.chdir(b.active_session.location.directory)
+    runtime.check_cwd()
+    require('opencode.context.derived_recipe').setup(require('opencode'))
+    -- Keep real collection and submission, substituting only the panel transition.
+    open = stub(runtime, 'open_target', function(opts, invocation)
+      if opts.new_session then
+        tabs.remove(b)
+        state.session.clear_active()
+        connection.operations.create_session = function()
+          return Promise.new():resolve(b.active_session)
+        end
+      end
+      local target = state.session.submission_target(opts.new_session)
+      target.location = invocation.location
+      return Promise.new():resolve(target)
+    end)
   end)
 
   after_each(function()
+    vim.env.GIT_DIR, vim.env.GIT_WORK_TREE, vim.env.GIT_INDEX_FILE = unpack(git_env, 1, 3)
+    open:revert()
+    state.session_tabs.reset()
+    state.session.clear_active()
+    state.jobs.set_server(previous_connection)
+    state.context.set_current_cwd(cwd)
     vim.fn.chdir(cwd)
-    vim.fn.delete(directory, 'd')
+    vim.fn.delete(root, 'rf')
   end)
 
-  it('resolves nil instead of rejecting', function()
-    assert.is_nil(base_context.get_git_diff({ git_diff = { enabled = true } }):wait())
+  it('reads each target index without using inherited Git paths, external diff or textconv', function()
+    vim.env.GIT_DIR, vim.env.GIT_WORK_TREE, vim.env.GIT_INDEX_FILE = cwd .. '/.git', cwd, root .. '/wrong-index'
+    local received = {}
+    for _, tab in ipairs({ a, b }) do
+      received[tab.active_session.id] = support.record_submissions(connection:observe(tab.active_session))
+    end
+    commands.run.execute({ 'inspect', '#git_diff' }):wait()
+    commands.run_new.execute({ 'inspect', '#git_diff' }):wait()
+    for name, staged in pairs(expected) do
+      assert.equals(1, #received[name])
+      assert.same(
+        { { text = '```\n' .. staged .. '\n```', source = { kind = 'provider', file_name = 'git_diff' } } },
+        received[name][1].context
+      )
+    end
   end)
 end)

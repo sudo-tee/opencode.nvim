@@ -16,7 +16,6 @@ local M = {}
 ---@field display_route string|nil
 ---@field current_mode string|nil
 ---@field last_output number
----@field last_sent_context OpencodeContext|nil
 ---@field current_context_config OpencodeContextConfig|nil
 ---@field context_updated_at number|nil
 ---@field active_session {id: string, location?: table}|nil
@@ -59,7 +58,6 @@ local _state = {
   last_output = 0,
   pre_zoom_width = nil,
   last_window_width_ratio = nil,
-  last_sent_context = nil,
   current_context_config = nil,
   context_updated_at = nil,
   active_session = nil,

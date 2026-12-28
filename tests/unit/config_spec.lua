@@ -30,6 +30,32 @@ describe('opencode.config', function()
     assert.is_true(config.values.ui.hide_single_tab)
   end)
 
+  it('moves legacy derived settings without replacing new settings or unrelated context', function()
+    local notices = {}
+    local notify = vim.notify
+    vim.notify = function(msg)
+      notices[#notices + 1] = msg
+    end
+    config.setup({
+      context = {
+        diagnostics = { only_closest = false, enabled = false },
+        git_diff = { enabled = true },
+        providers = { diagnostics = { enabled = true } },
+        agents = { enabled = false },
+      },
+    })
+    vim.notify = notify
+    assert.is_nil(config.context.diagnostics)
+    assert.is_nil(config.context.git_diff)
+    assert.is_true(config.context.providers.diagnostics.enabled)
+    assert.is_false(config.context.providers.diagnostics.only_closest)
+    assert.is_true(config.context.providers.git_diff.enabled)
+    assert.is_false(config.context.agents.enabled)
+    assert.equals(1, #notices)
+    assert.matches('context.providers.diagnostics', notices[1], 1, true)
+    assert.matches('context.providers.git_diff', notices[1], 1, true)
+  end)
+
   it('supports opening inline output session actions in new tabs', function()
     config.setup({ ui = { output = { actions = { open_in_new_tab = true } } } })
 

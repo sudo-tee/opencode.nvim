@@ -282,6 +282,41 @@ describe('V2 protocol Observation runtime', function()
     stop()
   end)
 
+  it('keeps partial session events pending and releases metadata waiters on close', function()
+    local value = connection()
+    local late = Promise.new()
+    local streams = install_operations(value, {
+      get_session = function()
+        return late
+      end,
+      list_messages = function()
+        return Promise.new()
+      end,
+    })
+    local observed = value:observe({ id = 'ses-main' })
+    local stopped, stop
+    stop = observed:watch({ 'session' }, function(current)
+      local sync = current:read().sync.session
+      if sync.state == 'error' then
+        stopped = sync.error.message
+        stop()
+      end
+    end)
+    local display = observed:watch({ 'messages' }, function() end)
+    emit(streams[1], event('ses-main', 'session.renamed', { title = 'new title' }))
+    assert.equals('new title', observed:read().session.title)
+    assert.equals('loading', observed:read().sync.session.state)
+    value:close('closed during first read'):wait()
+    flush(function()
+      return stopped ~= nil
+    end)
+    assert.equals('closed during first read', stopped)
+    assert.equals('loading', observed:read().sync.messages.state)
+    late:resolve(session('ses-main', 'parent'))
+    assert.is_nil(observed:read().session.parentID)
+    display()
+  end)
+
   it('reads each resource independently and keeps one failure scoped to that resource', function()
     local value = connection()
     local permission_failure = Promise.new():reject('permission unavailable')

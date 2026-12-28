@@ -9,6 +9,37 @@ local messaging = require('opencode.services.messaging')
 local session_runtime = require('opencode.services.session_runtime')
 
 describe('skill completion', function()
+  it('lists user commands and optional skills from the bound session directory', function()
+    local previous = state.opencode_server
+    local directory = vim.fn.getcwd() .. '/lua'
+    local connection = require('tests.unit.services_spec_support').mock_connection()
+    state.session.set_active({ id = 'locked', location = { directory = directory } })
+    connection.operations.get_user_commands = function(_, loc)
+      return Promise.new():resolve(loc.directory == directory and { bound = {} } or {})
+    end
+    local query = { trigger_char = '/', line = '/bound', input = 'bound' }
+    local commands = require('opencode.ui.completion.commands').get_source().complete(query):wait()
+    local absent = skills.get_source().complete(query):wait()
+    connection.operations.list_skills = function(_, loc)
+      return Promise.new():resolve(loc.directory == directory and { { name = 'bound-skill' } } or {})
+    end
+    local present = skills.get_source().complete(query):wait()
+    local picked
+    local picker = stub(require('opencode.ui.base_picker'), 'pick', function(opts)
+      picked = opts.items
+    end)
+    state.jobs.clear_server()
+    local startup = stub(require('opencode.server_job'), 'ensure_server').returns(Promise.new():resolve(connection))
+    require('opencode.ui.skill_picker').pick():wait()
+    startup:revert()
+    picker:revert()
+    state.session.clear_active()
+    state.jobs.set_server(previous)
+    assert.equals('/bound *', commands[1].label)
+    assert.same({}, absent)
+    assert.equals('/bound-skill *', present[1].label)
+    assert.same({ { name = 'bound-skill' } }, picked)
+  end)
   it('leaves the skill command editable instead of activating on selection', function()
     local previous_server = state.opencode_server
     local previous_sources = completion._sources

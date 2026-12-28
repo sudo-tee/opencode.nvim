@@ -150,10 +150,11 @@ function M.attach(observation, connection)
   observation._v2_horizon_ambiguous = false
 
   ---@param input OpencodeV2SubmitInput
-  ---@return Promise<OpencodeSubmission>
+  ---@return Promise<OpencodeSubmission|false>
   ---@param selected? {mode?: string, model?: string, variant?: string}
   ---@param on_input_id? fun(id: string)
-  function observation:submit(input, selected, on_input_id)
+  ---@param dispatch? OpencodeV2Dispatch
+  function observation:submit(input, selected, on_input_id, dispatch)
     if on_input_id then
       local input_id = input.id or id.ascending('message')
       input = vim.tbl_extend('force', {}, input, { id = input_id })
@@ -178,12 +179,15 @@ function M.attach(observation, connection)
       error(err, 0)
     end
     local stream_generation = self._v2_stream_generation
-    local called, request = pcall(connection.operations.submit, connection, self._session_id, input, nil, nil)
+    local called, request = pcall(connection.operations.submit, connection, self._session_id, input, nil, nil, dispatch)
     if not called then
       finish()
       error(request, 0)
     end
     local result = request:and_then(function(admission)
+      if admission == false then
+        return false
+      end
       ---@cast admission OpencodeV2Admission
       if not self:_is_current() then
         boundary.fail('submit response arrived after Observation release')
@@ -224,15 +228,13 @@ function M.attach(observation, connection)
 
   ---@param skill_id string
   ---@return Promise<boolean>
-  function observation:activate_skill(skill_id)
-    return self:_start_action(connection.operations.activate_skill, self._session_id, skill_id)
+  function observation:activate_skill(skill_id, dispatch)
+    return self:_start_action(connection.operations.activate_skill, self._session_id, skill_id, dispatch)
   end
 
   ---@param message_id string
-  ---@param _? any
-  ---@param reverse_path_map? OpencodeV2PathMap
   ---@return Promise<SessionRevertInfo>
-  function observation:revert_message(message_id, _, reverse_path_map)
+  function observation:revert_message(message_id)
     return self:_start_state_action(connection.operations.revert_message, function(revert)
       if revert.messageID ~= message_id then
         boundary.fail('invalid revert response')
@@ -240,7 +242,7 @@ function M.attach(observation, connection)
       self:read().session.revert = vim.deepcopy(revert)
       self:_event_changed('session')
       return revert
-    end, self._session_id, nil, { messageID = message_id }, nil, reverse_path_map)
+    end, self._session_id, nil, { messageID = message_id })
   end
 
   ---@return Promise<boolean>

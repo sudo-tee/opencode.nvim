@@ -26,15 +26,13 @@ local open_generation = 0
 ---@field selection? OpencodeSessionSelection Choices used to materialize this draft
 
 ---@class OpencodeDraftCreation
+---@field connection OpencodeServer
 ---@field result Promise<OpencodeDetachedSession|nil>
 ---@field ready Promise<boolean>
 ---@field cancelled boolean
 ---@field users integer
 ---@field unsubscribe? fun()
 ---@field cancel fun()
-
----@type table<string, OpencodeDraftCreation>
-local draft_creations = {}
 
 local function release_active_observation()
   local previous = active_binding
@@ -199,6 +197,32 @@ local function session_directory(session_fact)
   return session_fact.location and session_fact.location.directory or session_fact.directory
 end
 
+local function server_entry(session, mapping, location)
+  return vim.tbl_extend('force', session, { server_mapping = mapping, requested_location = location })
+end
+
+local function host_session(session, mapping)
+  if session and session.server_mapping then
+    mapping = session.server_mapping
+    local fields = vim.tbl_extend('force', {}, session)
+    fields.server_mapping, fields.requested_location = nil, nil
+    fields.location, fields.directory = nil, nil
+    local host = require('opencode.protocols.http').map_paths(fields, mapping.to_host)
+    local directory = session_directory(session)
+    if directory then
+      host.location = util.host_location(mapping, { directory = directory }, session.requested_location)
+      if session.directory then
+        host.directory = host.location.directory
+      end
+      if not util.same_directory(mapping.to_server(host.location.directory), directory) then
+        error('Cannot locate session directory ' .. directory .. ' locally; configure server.reverse_path_map')
+      end
+    end
+    return host, mapping
+  end
+  return session, mapping
+end
+
 local function sort_sessions(sessions)
   table.sort(sessions, function(a, b)
     if type(a.time) ~= 'table' or a.time.updated == nil or type(b.time) ~= 'table' or b.time.updated == nil then
@@ -259,29 +283,32 @@ end
 
 ---List sessions in the given scope. Always returns a non-nil array.
 ---@param scope? 'project' | 'global' defaults to project-scoped
+---@param target? OpencodeSubmissionTarget
 ---@return Promise<OpencodeSession[]|GlobalSession[]>
-M.list_sessions_by_scope = Promise.async(function(scope)
-  local connection = server_job.ensure_server():await()
+M.list_sessions_by_scope = Promise.async(function(scope, target)
+  target = target or state.session.submission_target()
+  local project_filter = scope ~= 'global' and not util.is_git_project()
+  local connection = target.connection or server_job.ensure_server():await()
+  target.connection = connection
   local sessions
   if scope == 'global' then
-    sessions = connection.operations.list_sessions_global(connection, util.apply_reverse_path_map):await()
+    sessions = connection.operations.list_sessions_global(connection):await()
   else
-    sessions = connection.operations
-      .list_sessions_project(connection, current_location(), util.apply_path_map, util.apply_reverse_path_map)
-      :await()
+    sessions = connection.operations.list_sessions_project(connection, { directory = target.server_directory }):await()
   end
   if type(sessions) ~= 'table' then
     error('Session list operation returned an invalid response')
   end
   sort_sessions(sessions)
-  if scope ~= 'global' and not util.is_git_project() then
-    local cwd = vim.fn.getcwd()
+  if project_filter then
     sessions = vim.tbl_filter(function(item)
       local directory = session_directory(item)
-      return type(directory) == 'string' and vim.startswith(cwd, directory)
+      return type(directory) == 'string' and vim.startswith(target.server_directory, directory)
     end, sessions)
   end
-  return sessions
+  return vim.tbl_map(function(session)
+    return server_entry(session, target.mapping, target.location)
+  end, sessions)
 end)
 
 local last_workspace_session = Promise.async(function()
@@ -304,34 +331,43 @@ function M.filter_pickable_sessions(sessions, parent_id)
 end
 
 ---@param session_or_id OpencodeSession|string
----@return OpencodeSession
-local function resolve_session(session_or_id)
+---@param target? {connection: OpencodeServer, location: OpencodeLocation, mapping: OpencodePathMapping}
+---@return OpencodeSession?, OpencodePathMapping?
+local function resolve_session(session_or_id, target)
   local selected_session = session_or_id
+  local query
   if type(session_or_id) == 'string' then
-    local active = state.session.active_observation()
-    local active_fact = active and active:read().session or nil
-    local location = (active_fact and active_fact.location)
-      or (state.active_session and state.active_session.location)
-      or current_location()
-    local connection = server_job.ensure_server():await()
+    query = target or state.session.submission_target()
+    local mapping = query.mapping
+    local connection = target and target.connection or server_job.ensure_server():await()
     selected_session = connection.operations
-      .get_session(connection, session_or_id, location, util.apply_path_map, util.apply_reverse_path_map)
+      .get_session(connection, session_or_id, query.location, mapping.to_server, target and mapping.to_host)
       :await()
+    if not selected_session then
+      return nil
+    end
   end
   if type(selected_session) ~= 'table' or type(selected_session.id) ~= 'string' then
     error('Session lookup returned an invalid response')
   end
-  return selected_session
+  if query and not target then
+    selected_session = server_entry(selected_session, query.mapping, query.location)
+  end
+  return host_session(selected_session, target and target.mapping)
+end
+
+local function activate_session(session, mapping)
+  state.model.clear()
+  state.session.set_active(session, mapping)
+  agent_model.ensure_current_mode():await()
 end
 
 ---Activate a session and initialize its mode without changing panel visibility or focus.
 ---@param session_or_id OpencodeSession|string
 ---@return Promise
 M.switch_session = Promise.async(function(session_or_id)
-  local selected_session = resolve_session(session_or_id)
-  state.model.clear()
-  state.session.set_active(selected_session)
-  agent_model.ensure_current_mode():await()
+  local session, mapping = resolve_session(session_or_id)
+  activate_session(assert(session, 'Session not found: ' .. tostring(session_or_id)), mapping)
 end)
 
 ---Activate a session, then open the panel or restore its input/output focus.
@@ -339,13 +375,14 @@ end)
 ---@param session_or_id OpencodeSession|string
 ---@return Promise
 M.select_session = Promise.async(function(session_or_id)
-  local selected_session = resolve_session(session_or_id)
+  local selected_session, mapping = resolve_session(session_or_id)
+  assert(selected_session, 'Session not found: ' .. tostring(session_or_id))
   local owner = session_tabs.owner_of(selected_session.id)
   if owner and owner.id ~= session_tabs.active_id() then
     -- Hide the outgoing panes before projecting the owner's window state.
     M.switch_session_tab(owner.id):await()
   else
-    M.switch_session(selected_session):await()
+    activate_session(selected_session, mapping)
   end
   if not state.ui.is_visible() then
     M.open()
@@ -360,15 +397,6 @@ M.open_if_closed = Promise.async(function(opts)
     M.open(opts):await()
   end
 end)
-
----@param candidates? {path:string}[]
-M.is_prompting_allowed = function(candidates)
-  local allowed, err_msg = context.check_prompt_guard(candidates)
-  if not allowed then
-    vim.notify(err_msg or 'Prompt denied by prompt_guard', vim.log.levels.ERROR)
-  end
-  return allowed
-end
 
 M.check_cwd = function()
   local runtime = session_tabs.current()
@@ -420,39 +448,42 @@ local function prepare_group_switch(replacing_draft)
 end
 
 ---@class OpencodeSubmissionTarget
+---@field revoked? boolean
 ---@field tab_id? string
+---@field restored_from? string Placeholder replaced by this open's verified selection.
 ---@field session? OpencodeSession
 ---@field connection? OpencodeServer
 ---@field location OpencodeLocation
+---@field server_directory string Expected location in observation coordinates.
+---@field mapping OpencodePathMapping
 
 ---@param opts? OpenOpts
+---@param invocation? OpencodeSubmissionTarget
+---@param source? OpencodeSubmissionTarget Binding before this open may change the foreground tab.
 ---@return OpencodeSubmissionTarget?
-local function open(opts)
+local function open(opts, invocation, source)
+  source = source or invocation
   opts = opts or { focus = 'input', new_session = false }
   open_generation = open_generation + 1
   local request = open_generation
   local editor_cwd = vim.fs.normalize(vim.fn.getcwd())
+  local mapping = invocation and invocation.mapping or util.capture_path_map(editor_cwd)
   local existing_tab = session_tabs.current()
   local tabs_initialized = not config.ui.restore_tabs_on_startup or tab_persistence.is_initialized()
   local draft_tab_id = tabs_initialized and existing_tab and not state.active_session and existing_tab.id
 
   local initial = session_tabs.ensure_current()
   local selected_id, selected_session = initial.id, initial.active_session
+  local restored_from
   session_tabs.set_context(context.get_context())
 
   state.ui.set_opening(true)
 
   local created_windows
+  local load_editor = not ui.is_opencode_focused()
   local function prepare_windows(open_action)
-    if opts.new_session then
-      context.clear_files()
-      context.clear_selections()
-    end
-    if not ui.is_opencode_focused() then
-      context.load()
-    end
-    if open_action ~= 'reuse_visible' and opts.focus ~= 'output' then
-      M.is_prompting_allowed()
+    if not opts.new_session and load_editor then
+      context.load(source ~= nil)
     end
     created_windows = ui.prepare_windows(open_action, opts)
   end
@@ -472,7 +503,8 @@ local function open(opts)
     end
     if restoring then
       local restored = restoring:await()
-      if restored and restored.replaced == selected_id then
+      if not opts.new_session and restored and restored.replaced == selected_id then
+        restored_from = restored.replaced
         selected_id, selected_session = restored.tab_id, restored.session
       end
     end
@@ -510,24 +542,61 @@ local function open(opts)
     error('Server failed to start', 0)
   end
 
+  if
+    (source and (state.opencode_server ~= server or (source.connection and server ~= source.connection)))
+    or opts.new_session
+      and (session_tabs.active_id() ~= selected_id or (state.active_session and state.active_session.id) ~= (selected_session and selected_session.id) or (source and source.session and not vim.deep_equal(
+        source.location,
+        state.session.submission_target().location
+      )) or (source and vim.fs.normalize(vim.fn.getcwd()) ~= editor_cwd))
+  then
+    state.ui.set_opening(false)
+    return nil
+  end
+  if
+    source
+    and not opts.new_session
+    and selected_id == initial.id
+    and (initial.active_session and initial.active_session.id) == (selected_session and selected_session.id)
+  then
+    session_tabs.continue_submissions(initial, selected_session, server)
+  end
   M.check_cwd()
 
   local ok, err = pcall(function()
     if opts.new_session then
+      session_tabs.replace_draft(initial, invocation, server)
+      context.clear_files()
+      context.clear_selections()
+      if load_editor then
+        context.load(source ~= nil)
+      end
       state.session.clear_active()
+      selected_session = nil
       agent_model.ensure_current_mode():await()
     else
       agent_model.ensure_current_mode():await()
       -- Reopening an intentional draft must not adopt another tab's recent session.
       local preserve_draft = draft_tab_id and session_tabs.active_id() == draft_tab_id
-      if not state.active_session and not opts.draft and not preserve_draft then
+      if
+        not state.active_session
+        and not opts.draft
+        and not preserve_draft
+        and tab_persistence.can_restore_draft(initial)
+      then
         local resumed, recent = pcall(function()
           return last_workspace_session():await()
         end)
+        if request ~= open_generation then
+          return
+        end
         if not resumed then
           log.warn('Failed to resume the most recent session: ' .. tostring(recent))
-        elseif recent and session_tabs.active_id() == selected_id and not state.active_session then
-          state.session.set_active(recent)
+        elseif recent and session_tabs.active_id() == selected_id and tab_persistence.can_restore_draft(initial) then
+          recent, mapping = host_session(recent, mapping)
+          session_tabs.continue_submissions(initial, recent, server, initial)
+          state.session.set_active(recent, mapping)
+          restored_from = initial.id
           selected_session = recent
         end
         -- No server session here: the first prompt creates one (messaging.send_message).
@@ -554,27 +623,31 @@ local function open(opts)
   -- converges only through this GET on open.
   agent_model.sync_from_server()
 
+  local location = (selected_session and selected_session.location)
+    or (invocation and invocation.location)
+    or { directory = editor_cwd }
   return {
+    restored_from = restored_from,
     tab_id = selected_id,
     session = selected_session,
     connection = server,
-    location = selected_session and selected_session.location or { directory = editor_cwd },
+    location = vim.deepcopy(location),
+    server_directory = mapping.to_server(location.directory),
+    mapping = mapping,
   }
 end
 
-M.open = Promise.async(function(opts)
-  if open(opts) then
+M.open = Promise.async(function(opts, invocation)
+  if open(opts, invocation) then
     return 'ok'
   end
 end)
 
 ---The binding established by this open, never one imposed by a concurrent action.
-M.open_skill_target = Promise.async(function()
-  return open({ new_session = false, focus = 'output' })
-end)
+M.open_target = Promise.async(open)
 
 ---@param selected? OpencodeSessionSelection
-local create_session = Promise.async(function(connection, location, title_or_opts, selected)
+local create_session = Promise.async(function(connection, location, title_or_opts, selected, mapping)
   local session_request = {}
 
   if type(title_or_opts) == 'string' then
@@ -584,25 +657,30 @@ local create_session = Promise.async(function(connection, location, title_or_opt
   end
 
   local session_response = connection.operations
-    .create_session(connection, location, session_request, util.apply_path_map, util.apply_reverse_path_map, selected)
+    .create_session(connection, location, session_request, mapping.to_server, nil, selected)
     :catch(function(err)
       vim.notify('Error creating new session: ' .. vim.inspect(err), vim.log.levels.ERROR)
     end)
     :await()
 
   if session_response and session_response.id then
-    return session_response
+    local entry = server_entry(session_response, mapping, location)
+    entry.location = session_response.location
+      or { directory = session_response.directory or mapping.to_server(location.directory) }
+    return entry
   end
 end)
 
 ---Apply resolved choices only if the initiating tab still has the selection we read.
-local function current_creation()
+local function current_creation(target)
   local tab_id, session = state.active_session_tab, state.active_session
-  local location, choices = current_location(), agent_model.capture_selection(state)
-  local connection = server_job.ensure_server():await()
-  local selected = agent_model.resolve_session_selection(connection, location, choices):await()
+  local owner = target.tab_id and target.tab_id ~= tab_id and session_tabs.get(target.tab_id) or state
+  local choices = agent_model.capture_selection(owner)
+  local connection = target.connection or server_job.ensure_server():await()
+  local selected = agent_model.resolve_session_selection(connection, target.location, choices, target.mapping):await()
   if
-    tab_id == state.active_session_tab
+    (not target.tab_id or target.tab_id == tab_id)
+    and tab_id == state.active_session_tab
     and session == state.active_session
     and choices.mode == state.current_mode
     and choices.model == state.current_model
@@ -610,14 +688,22 @@ local function current_creation()
   then
     agent_model.apply_message_update(tab_id, selected)
   end
-  return connection, location, selected
+  return connection, selected
 end
 
+---@param title_or_opts string|boolean|table|nil
+---@param target {location:OpencodeLocation,mapping:OpencodePathMapping,connection?:OpencodeServer,tab_id?:string}
+M.create_session_entry = Promise.async(function(title_or_opts, target)
+  local connection, selected = current_creation(target)
+  return create_session(connection, target.location, title_or_opts, selected, target.mapping):await()
+end)
+
 ---@param title_or_opts? string|boolean|table
+---@param target? {location:OpencodeLocation,mapping:OpencodePathMapping}
 ---@return Promise<OpencodeSession|nil>
-M.create_new_session = Promise.async(function(title_or_opts)
-  local connection, location, selected = current_creation()
-  return create_session(connection, location, title_or_opts, selected):await()
+M.create_new_session = Promise.async(function(title_or_opts, target)
+  target = target or { location = current_location(), mapping = util.capture_path_map() }
+  return host_session(M.create_session_entry(title_or_opts, target):await())
 end)
 
 ---@class OpencodeDetachedSession
@@ -626,7 +712,14 @@ end)
 ---@field observation OpencodeObservation
 ---@field selection OpencodeSessionSelection
 
+local function delete_session(connection, session_id, location, path_map)
+  return connection.operations.delete_session(connection, session_id, location, path_map):and_then(function(deleted)
+    assert(deleted, 'Server declined to delete session: ' .. session_id)
+  end)
+end
+
 ---@class OpencodeDraftRequest
+---@field mapping OpencodePathMapping
 ---@field connection OpencodeV1Connection|OpencodeV2Connection
 ---@field location OpencodeLocation
 ---@field choices OpencodeCreationChoices
@@ -637,26 +730,27 @@ end)
 ---@param draft? OpencodeDraftRequest
 ---@return Promise<OpencodeDetachedSession>
 M.create_detached_session = Promise.async(function(title_or_opts, draft)
+  local mapping = draft and draft.mapping or util.capture_path_map()
   local connection, location, selected
   if draft then
     connection, location = draft.connection, draft.location
-    selected = agent_model.resolve_session_selection(connection, location, draft.choices):await()
+    selected = agent_model.resolve_session_selection(connection, location, draft.choices, mapping):await()
   else
-    connection, location, selected = current_creation()
+    location = current_location()
+    connection, selected = current_creation({ mapping = mapping, location = location })
   end
-  local session = create_session(connection, location, title_or_opts, selected):await()
+  local session = create_session(connection, location, title_or_opts, selected, mapping):await()
   if not session then
     error('Failed to create detached session')
   end
-  session = vim.tbl_extend('force', {}, session, {
-    location = session.location or (session.directory and { directory = session.directory }) or location,
-  })
+  local native = session.location
+  session = host_session(session)
   local ok, observation = pcall(function()
-    return connection:observe({ id = session.id, location = session.location })
+    return connection:observe({ id = session.id, location = native })
   end)
   if not ok then
     local deleted, delete_error = pcall(function()
-      connection.operations.delete_session(connection, session.id, session.location, util.apply_path_map):await()
+      delete_session(connection, session.id, native):await()
     end)
     if not deleted then
       log.warn('Failed to delete detached session after observation failure: %s', vim.inspect(delete_error))
@@ -676,13 +770,29 @@ local function release_draft_observation(entry)
 end
 
 ---@param detached OpencodeDetachedSession
-local function discard_detached(detached)
+local function discard_detached(detached, mapping)
   local connection, session = detached.connection, detached.session
-  connection.operations
-    .delete_session(connection, session.id, session.location, util.apply_path_map)
-    :catch(function(err)
-      log.warn('Failed to delete abandoned draft session %s: %s', session.id, vim.inspect(err))
-    end)
+  if not connection:is_ready() then
+    log.warn('Could not delete abandoned draft %s: connection closed', session.id)
+    return
+  end
+  delete_session(connection, session.id, session.location, mapping.to_server):catch(function(err)
+    log.warn('Failed to delete abandoned draft session %s: %s', session.id, vim.inspect(err))
+  end)
+end
+
+---@param observation OpencodeObservation
+---@param ready Promise<boolean>
+local function watch_session_metadata(observation, ready)
+  local function changed()
+    local sync = observation:read().sync.session
+    if sync.state == 'current' or sync.state == 'error' then
+      ready:resolve(sync.state == 'current')
+    end
+  end
+  local unsubscribe = observation:watch({ 'session' }, changed)
+  changed()
+  return unsubscribe
 end
 
 ---@param tab_id string
@@ -700,39 +810,34 @@ local materialize_draft = Promise.async(function(tab_id, entry, draft)
   ---@cast detached OpencodeDetachedSession
   local owner = session_tabs.get(tab_id)
   if entry.cancelled or not owner or owner.active_session or state.opencode_server ~= connection then
-    discard_detached(detached)
+    discard_detached(detached, draft.mapping)
     return nil
   end
 
-  local observation = detached.observation
-  local function changed()
-    local sync = observation:read().sync.session
-    if sync.state == 'current' or sync.state == 'error' then
-      entry.ready:resolve(sync.state == 'current')
-    end
-  end
-  entry.unsubscribe = observation:watch({ 'session' }, changed)
-  changed()
+  entry.unsubscribe = watch_session_metadata(detached.observation, entry.ready)
   local ready = entry.ready:await()
   owner = session_tabs.get(tab_id)
   if not ready or entry.cancelled or not owner or owner.active_session or state.opencode_server ~= connection then
-    discard_detached(detached)
+    discard_detached(detached, draft.mapping)
     return nil
   end
+  session_tabs.continue_submissions(owner, detached.session, connection)
   if session_tabs.active_id() == tab_id then
-    state.session.set_active(detached.session)
+    state.session.set_active(detached.session, draft.mapping)
   else
-    session_tabs.set_session(owner, detached.session)
+    session_tabs.set_session(owner, detached.session, draft.mapping)
   end
   return detached
 end)
 
 ---@param connection OpencodeServer
 ---@param session OpencodeSession
+---@param ready Promise<boolean>
 ---@return OpencodeSessionLease
-function M.retain_session(connection, session)
-  local observation = connection:observe(session)
-  local unsubscribe = observation:watch({ 'session' }, function() end)
+local function retain_session(connection, session, ready)
+  local observation = state.session.observe(connection, session)
+  ---@type (fun())?
+  local unsubscribe = watch_session_metadata(observation, ready)
   return {
     session = session,
     connection = connection,
@@ -750,7 +855,7 @@ end
 ---Concurrent callers share creation and hold independent leases on its metadata subscription.
 ---Returns nil on creation/metadata failure, missing draft, or cancellation (including tab close).
 ---Rejects on unexpected observation/runtime failure.
----Existing sessions are returned as-is; callers retain their operation-specific readiness checks.
+---Both existing and newly created sessions require current metadata before submission.
 ---tab_id defaults to the active tab; a supplied tab never follows tab switches.
 ---@type fun(tab_id?: string, draft?: OpencodeDraftRequest): Promise<OpencodeSessionLease|nil>
 M.ensure_session = Promise.async(
@@ -768,16 +873,42 @@ M.ensure_session = Promise.async(
     end
     local session = runtime and runtime.active_session or (not tab_id and state.active_session)
     if session then
-      return M.retain_session(connection, session)
+      local ready = Promise.new()
+      local lease = retain_session(connection, session, ready)
+      local cancel_if_closed
+      if runtime and not ready:is_resolved() then
+        -- Removing a local tab leaves its remote session and in-flight GET alive.
+        cancel_if_closed = function()
+          if session_tabs.get(runtime.id) ~= runtime then
+            ready:resolve(false)
+          end
+        end
+        state.store.subscribe('session_tabs_changed', cancel_if_closed)
+        cancel_if_closed()
+      end
+      local current = ready:await()
+      if cancel_if_closed then
+        state.store.unsubscribe('session_tabs_changed', cancel_if_closed)
+      end
+      if not current then
+        lease.release()
+        return nil
+      end
+      return lease
     end
     if not runtime then
       return nil
     end
     ---@cast tab_id string
-    local entry = draft_creations[tab_id]
+    local entry = runtime.draft_creation
+    if entry and entry.connection ~= connection then
+      entry.cancel()
+      entry = nil
+    end
     if not entry then
       ---@type OpencodeDraftCreation
       local creation = {
+        connection = connection,
         result = Promise.new(),
         ready = Promise.new(),
         cancelled = false,
@@ -790,32 +921,28 @@ M.ensure_session = Promise.async(
         creation.ready:resolve(false)
         release_draft_observation(creation)
       end
-      draft_creations[tab_id] = creation
-      runtime._draft_release = creation.cancel
+      runtime.draft_creation = creation
+      local function finish(detached)
+        if runtime.draft_creation == creation then
+          runtime.draft_creation = nil
+        end
+        if not detached then
+          creation.cancel()
+        end
+      end
       local owner = tab_id == session_tabs.active_id() and state or runtime
       materialize_draft(tab_id, creation, draft or {
           connection = connection,
           location = { directory = owner.current_cwd or vim.fn.getcwd() },
           choices = agent_model.capture_selection(owner),
+          mapping = util.capture_path_map(),
         })
         :and_then(function(detached)
-          draft_creations[tab_id] = nil
-          local owner = session_tabs.get(tab_id)
-          if owner and owner._draft_release == creation.cancel then
-            owner._draft_release = nil
-          end
-          if not detached then
-            creation.cancel()
-          end
+          finish(detached)
           creation.result:resolve(detached)
         end)
         :catch(function(err)
-          draft_creations[tab_id] = nil
-          local owner = session_tabs.get(tab_id)
-          if owner and owner._draft_release == creation.cancel then
-            owner._draft_release = nil
-          end
-          creation.cancel()
+          finish(nil)
           creation.result:reject(err)
         end)
     end
@@ -847,19 +974,20 @@ M.ensure_session = Promise.async(
 ---Rename a session without mutating the supplied fact or prompting for input.
 ---@param session OpencodeSession
 ---@param title string
+---@param native_location? OpencodeLocation Captured when renaming an observed session.
 ---@return Promise<OpencodeSession> Updated copy; rejects if disconnected or the operation fails.
-M.rename_session = Promise.async(function(session, title)
+M.rename_session = Promise.async(function(session, title, native_location)
   local connection = state.opencode_server
   if not connection or not connection:is_ready() then
     error('Connection is not ready')
   end
-  local location = session.location
+  local location = native_location
+    or session.location
     or (session.directory and { directory = session.directory })
     or (state.active_session and state.active_session.location)
     or current_location()
-  connection.operations
-    .rename_session(connection, session.id, location, title, util.apply_path_map, util.apply_reverse_path_map)
-    :await()
+  local path_map = not (native_location or session.server_mapping) and util.capture_path_map().to_server or nil
+  connection.operations.rename_session(connection, session.id, location, title, path_map):await()
   local updated = vim.deepcopy(session)
   updated.title = title
   return updated
@@ -893,6 +1021,7 @@ end
 ---@return Promise Deletes after replacing an affected active session; rejects on operation failure.
 M.delete_sessions = Promise.async(function(sessions_to_delete, candidates, on_deleted)
   local connection = state.opencode_server
+  local mapping = util.capture_path_map()
   local to_delete_ids = {}
   for _, s in ipairs(sessions_to_delete) do
     to_delete_ids[s.id] = true
@@ -920,14 +1049,13 @@ M.delete_sessions = Promise.async(function(sessions_to_delete, candidates, on_de
   end
 
   for _, session in ipairs(sessions_to_delete) do
-    connection.operations
-      .delete_session(
-        connection,
-        session.id,
-        session.location or (session.directory and { directory = session.directory }),
-        util.apply_path_map
-      )
-      :await()
+    delete_session(
+      connection,
+      session.id,
+      session.location or (session.directory and { directory = session.directory }),
+      not session.server_mapping and mapping.to_server or nil
+    ):await()
+    state.context.set_accepted(connection, session.id, nil)
     if on_deleted then
       on_deleted(session)
     end
@@ -936,26 +1064,36 @@ end)
 
 ---@param session OpencodeSession
 ---@param message_id? string Omit to fork the complete session.
+---@param origin? OpencodeSubmissionTarget Local binding for a server-side observation.
 ---@return Promise<OpencodeSession|nil> Rejects on operation failure.
-M.fork_session = Promise.async(function(session, message_id)
+M.fork_session = Promise.async(function(session, message_id, origin)
+  if origin then
+    session = server_entry(session, origin.mapping, origin.location)
+  end
   local connection = state.opencode_server
-  return connection.operations
+  local mapping = session.server_mapping or util.capture_path_map()
+  local fork = connection.operations
     .fork_session(
       connection,
       session.id,
-      session.location or (session.directory and { directory = session.directory }),
+      session.location
+        or (session.directory and { directory = session.directory })
+        or (origin and { directory = origin.server_directory })
+        or current_location(),
       message_id and { messageID = message_id } or {},
-      util.apply_path_map,
-      util.apply_reverse_path_map
+      not session.server_mapping and mapping.to_server or nil
     )
     :await()
+  return server_entry(fork, mapping, session.requested_location)
 end)
 
 ---Mount an existing session in a new logical panel tab.
 ---@param selected_session OpencodeSession|nil Nil mounts a tab with no session; the first prompt creates one.
 ---@param directory? string Explicit tab directory; omitted preserves existing behavior.
+---@param mapping? OpencodePathMapping Mapping used to read the session.
 ---@return Promise<OpencodeSession|nil>
-M.open_session_in_tab = Promise.async(function(selected_session, directory)
+M.open_session_in_tab = Promise.async(function(selected_session, directory, mapping)
+  selected_session, mapping = host_session(selected_session, mapping)
   if selected_session and not selected_session.id then
     return nil
   end
@@ -982,7 +1120,7 @@ M.open_session_in_tab = Promise.async(function(selected_session, directory)
   end
   session_tabs.sync()
 
-  local runtime = session_tabs.create(selected_session)
+  local runtime = session_tabs.create(selected_session, mapping)
   if directory then
     runtime.bound_directory = directory
     runtime.bound_editor_cwd = vim.fn.getcwd()
@@ -1026,34 +1164,30 @@ M.open_session = Promise.async(function(opts)
     error('Session directory does not exist: ' .. directory)
   end
   local location = { directory = directory }
+  local mapping = util.capture_path_map()
+  local expected_directory = vim.fs.normalize(mapping.to_host(mapping.to_server(directory)))
   local connection = server_job.ensure_server():await()
-  local server_directory = vim.fs.normalize(util.apply_path_map(directory))
-  ---@param candidate_directory string
-  ---@return boolean
-  local function matches_directory(candidate_directory)
-    local normalized = vim.fs.normalize(candidate_directory)
-    -- Responses may remain server-side when no reverse mapping is configured.
-    return normalized == directory or normalized == server_directory
-  end
   local selected_session
   if opts.session_id then
-    selected_session = connection.operations
-      .get_session(connection, opts.session_id, location, util.apply_path_map, util.apply_reverse_path_map)
-      :await()
+    selected_session =
+      resolve_session(opts.session_id, { connection = connection, location = location, mapping = mapping })
     if not selected_session then
       error('Session not found: ' .. opts.session_id)
     end
     local selected_directory = session_directory(selected_session)
-    if selected_directory and not matches_directory(selected_directory) then
+    if selected_directory and vim.fs.normalize(selected_directory) ~= expected_directory then
       error('Session belongs to a different directory: ' .. selected_directory)
     end
   elseif not opts.new then
-    local sessions = connection.operations
-      .list_sessions_project(connection, location, util.apply_path_map, util.apply_reverse_path_map)
-      :await()
+    local sessions =
+      connection.operations.list_sessions_project(connection, location, mapping.to_server, mapping.to_host):await()
     for _, candidate in ipairs(sort_sessions(sessions)) do
       local candidate_directory = session_directory(candidate)
-      if not candidate.parentID and candidate_directory and matches_directory(candidate_directory) then
+      if
+        not candidate.parentID
+        and candidate_directory
+        and vim.fs.normalize(candidate_directory) == expected_directory
+      then
         selected_session = candidate
         break
       end
@@ -1061,28 +1195,25 @@ M.open_session = Promise.async(function(opts)
   end
   if not selected_session then
     selected_session = connection.operations
-      .create_session(connection, location, { title = opts.title }, util.apply_path_map, util.apply_reverse_path_map)
+      .create_session(connection, location, { title = opts.title }, mapping.to_server, mapping.to_host)
       :await()
     if not selected_session then
       error('Failed to create session')
     end
   end
   selected_session = vim.tbl_extend('force', {}, selected_session, { location = location })
-  M.open_session_in_tab(selected_session, directory):await()
+  M.open_session_in_tab(selected_session, directory, mapping):await()
   return selected_session
 end)
 
 ---@param session_id string
 ---@return Promise<OpencodeSession|nil>
 M.open_session_in_tab_by_id = Promise.async(function(session_id)
-  local connection = server_job.ensure_server():await()
-  local selected_session = connection.operations
-    .get_session(connection, session_id, current_location(), util.apply_path_map, util.apply_reverse_path_map)
-    :await()
+  local selected_session, mapping = resolve_session(session_id)
   if not selected_session then
     return nil
   end
-  return M.open_session_in_tab(selected_session):await()
+  return M.open_session_in_tab(selected_session, nil, mapping):await()
 end)
 
 ---Open a new session in a logical tab inside the Opencode panel.
@@ -1094,11 +1225,15 @@ M.open_session_tab = Promise.async(function(title)
   if not title then
     return M.open_session_in_tab(nil, directory):await()
   end
-  local new_session = M.create_new_session(title):await()
+  local target = {
+    location = directory and { directory = directory } or current_location(),
+    mapping = runtime and runtime.mapping or util.capture_path_map(),
+  }
+  local new_session = M.create_new_session(title, target):await()
   if not new_session then
     return nil
   end
-  return M.open_session_in_tab(new_session, directory):await()
+  return M.open_session_in_tab(new_session, directory, target.mapping):await()
 end)
 
 ---Switch to a logical tab inside the Opencode panel.
@@ -1234,14 +1369,6 @@ function M.close_session_tab(tab_id)
     open_action = 'restore_hidden',
   })
   return true
-end
-
----@param opts? SendMessageOpts
-function M.before_run(opts)
-  local is_new_session = opts and opts.new_session or not state.active_session
-  M.open({
-    new_session = is_new_session,
-  })
 end
 
 ---@param session_id? string
@@ -1477,7 +1604,7 @@ M.handle_directory_change = Promise.async(function(cwd)
   state.session.clear_active()
   context.unload_attachments()
 
-  state.session.set_active(last_workspace_session():await() or M.create_new_session():await())
+  state.session.set_active(host_session(last_workspace_session():await() or M.create_new_session():await()))
 
   log.debug('Loaded session for new working dir ' .. vim.inspect({ session = state.active_session }))
 end)

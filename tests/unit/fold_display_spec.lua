@@ -179,6 +179,27 @@ describe('fold display with a real Neovim UI', function()
     assert_input_untouched()
   end)
 
+  it('keeps the provider label visible and reveals the complete context on open', function()
+    exec([[
+      local part = {
+        kind = 'editor_context', source = { kind = 'provider', file_name = 'git_diff' },
+        text = 'diff --git a/example b/example\n-old line\n+new line',
+      }
+      local formatted = require('opencode.ui.formatter').format_part(part, { kind = 'user' }, true)
+      output.set_lines(formatted.lines)
+      output.set_folds(formatted.fold_ranges)
+    ]])
+    local closed = screen()
+    assert.is_truthy(closed:find('git_diff', 1, true))
+    assert.is_truthy(closed:find('3 lines hidden', 1, true))
+    assert.is_falsy(closed:find('diff --git', 1, true))
+    exec([[vim.cmd('2foldopen')]])
+    local open = screen()
+    for _, line in ipairs({ 'diff --git a/example b/example', '-old line', '+new line' }) do
+      assert.is_truthy(open:find(line, 1, true))
+    end
+  end)
+
   it('keeps tool borders beside both input and result fold summaries', function()
     exec([[
       local formatter = require('opencode.ui.formatter')

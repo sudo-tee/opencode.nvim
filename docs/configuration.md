@@ -371,40 +371,17 @@ require('opencode').setup({
   },
   context = {
     enabled = true,
-    cursor_data = {
-      enabled = false,
-      context_lines = 5, -- Number of lines before and after cursor to include in context
+    providers = {
+      cursor_data = { enabled = false, context_lines = 5 },
+      diagnostics = { enabled = true, info = false, warning = true, error = true, only_closest = true },
+      git_diff = { enabled = false },
     },
-    diagnostics = {
-      enabled = true,
-      info = false,
-      warning = true,
-      error = true,
-      only_closest = true, -- Only diagnostics for cursor/selection; disable to include the whole buffer
-    },
-    current_file = {
-      enabled = true,
-      show_full_path = true,
-    },
-    files = {
-      enabled = true,
-      show_full_path = true,
-    },
-    selection = {
-      enabled = true,
-    },
-    review_comments = {
-      enabled = true,
-    },
-    agents = {
-      enabled = true,
-    },
-    buffer = {
-      enabled = false, -- Disable entire buffer context by default, only used in quick chat
-    },
-    git_diff = {
-      enabled = false,
-    },
+    current_file = { enabled = true, show_full_path = true },
+    files = { enabled = true, show_full_path = true },
+    selection = { enabled = true },
+    review_comments = { enabled = true },
+    agents = { enabled = true },
+    buffer = { enabled = false },
     -- Clipboard backend for image paste: 'auto' (OS/WSL detection), 'wayland' (wl-paste),
     -- 'x11' (xclip), 'windows' (powershell.exe, slow) or 'macos' (osascript)
     clipboard_image_provider = 'auto',
@@ -616,23 +593,13 @@ Highlight customization is covered in [Hooks and events](extensions.md#highlight
 
 ## Context
 
-Read [Context](context.md) for what gets sent and when. A focused setup might
-disable automatic current-file attachment while keeping selections:
+See [Context](context.md) for attachment rules. Set `context.current_file.enabled = false`
+to keep selections without automatically attaching the current file. With `only_closest`,
+diagnostics use the active range, then selections from the current file, then
+the cursor line. Set `only_closest = false` to include the whole file.
 
-```lua
-require('opencode').setup({
-  context = {
-    current_file = { enabled = false },
-    selection = { enabled = true },
-    diagnostics = { only_closest = false, info = false, warning = true, error = true },
-  },
-})
-```
-
-Cursor context is off by default; enable it with
-`context.cursor_data = { enabled = true, context_lines = 5 }`.
-Current and mentioned file display paths are controlled by
-`context.current_file.show_full_path` and `context.files.show_full_path`.
+Move `cursor_data`, `diagnostics` and `git_diff` from `context` to `context.providers`.
+The old keys are deprecated. New values take precedence, e.g. `context.providers.git_diff.enabled = true`.
 
 ## Pickers and completion
 

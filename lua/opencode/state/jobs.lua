@@ -24,11 +24,14 @@ end
 
 ---@param server OpencodeServer|nil
 function M.set_server(server)
+  if server ~= store.get('opencode_server') then
+    require('opencode.state.context').reset_accepted()
+  end
   return store.set('opencode_server', server)
 end
 
 function M.clear_server()
-  return store.set('opencode_server', nil)
+  return M.set_server(nil)
 end
 
 ---@param port integer

@@ -108,7 +108,7 @@ deleting sessions.
 mode, but some terminals send it as plain `<CR>`.
 
 The current file is sent with the prompt by default. Type `#` in insert mode to
-see and toggle what will be sent. If you work with files that must not leave
+toggle context sources. If you work with files that must not leave
 your machine, read [Context](context.md) first.
 
 ![Input context completion menu with current file, diagnostics, and a selection](https://github.com/user-attachments/assets/1f36af7e-3ddd-4419-999e-0bff4941b3a0)

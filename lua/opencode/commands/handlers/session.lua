@@ -38,7 +38,7 @@ local function invalid_arguments(message)
 end
 
 ---@param warning string
----@param callback fun(state_obj: OpencodeState, observation: OpencodeV1Observation|OpencodeV2Observation, session_fact: OpencodeSession, connection: OpencodeServer, location: OpencodeLocation): any
+---@param callback fun(state_obj: OpencodeState, observation: OpencodeObservation, session_fact: OpencodeSession, connection: OpencodeServer, location: OpencodeLocation): any
 ---@return any
 local function with_active_session(warning, callback)
   local state_obj = state
@@ -52,9 +52,7 @@ local function with_active_session(warning, callback)
   if type(session) ~= 'table' or type(session.id) ~= 'string' then
     error('Active Observation has no session')
   end
-  local location = session.location
-    or state_obj.active_session.location
-    or { directory = state_obj.current_cwd or vim.fn.getcwd() } --[[@as OpencodeLocation]]
+  local location = session.location or { directory = state_obj.session.submission_target().server_directory }
   return callback(state_obj, observation, session, connection, location)
 end
 
@@ -104,10 +102,12 @@ end
 ---@param error_prefix string
 ---@param on_success? fun(...)
 local function run_api_action_with_checktime(request_promise, error_prefix, on_success)
+  local owner = state.session.submission_owner()
   request_promise
     :and_then(function(...)
+      state.context.set_accepted(owner.connection, owner.session.id, nil)
       schedule_checktime()
-      if on_success then
+      if on_success and state.session.in_foreground(owner) then
         on_success(...)
       end
     end)
@@ -184,7 +184,8 @@ M.actions.select_session = Promise.async(function(parent_id, scope)
   if scope == nil then
     scope = session_runtime.is_session_locked() and 'global' or 'project'
   end
-  local sessions = session_runtime.list_sessions_by_scope(scope):await()
+  local target = state.session.submission_target()
+  local sessions = session_runtime.list_sessions_by_scope(scope, target):await()
   local filtered_sessions = session_runtime.filter_pickable_sessions(sessions, parent_id)
   if #filtered_sessions == 0 then
     vim.notify(parent_id and 'No child sessions found' or 'No sessions found', vim.log.levels.INFO)
@@ -202,7 +203,7 @@ M.actions.select_session = Promise.async(function(parent_id, scope)
       return
     end
     session_runtime.select_session(selected_session)
-  end, { scope = scope })
+  end, { scope = scope, target = target })
 end)
 
 ---@param value? boolean if nil toggle, otherwise set to value
@@ -383,7 +384,7 @@ function M.actions.navigate_session_tree(direction, interaction, wrap, empty_pol
       return
     end
 
-    return session_runtime.select_session(all_sessions[target_idx].id)
+    return session_runtime.select_session(all_sessions[target_idx])
   end)()
 end
 
@@ -404,12 +405,24 @@ function M.actions.compact_session(current_session)
       return
     end
 
+    if current_session then
+      local directory = current_session.location and current_session.location.directory or current_session.directory
+      if directory then
+        location =
+          { directory = current_session.server_mapping and directory or util.capture_path_map().to_server(directory) }
+      end
+    end
     notify_promise(
-      operations.summarize_session(connection, target.id, target.location or location, {
+      operations.summarize_session(connection, target.id, location, {
         providerID = provider_id,
         modelID = model_id,
-      }, util.apply_path_map),
-      function()
+      }),
+      function(result)
+        if result == false then
+          vim.notify('Server declined to compact session: ' .. target.id, vim.log.levels.WARN)
+          return
+        end
+        state.context.set_accepted(connection, target.id, nil)
         vim.notify('Session compacted successfully', vim.log.levels.INFO)
       end,
       'Failed to compact session: '
@@ -420,37 +433,23 @@ end
 function M.actions.share()
   return with_active_session('No active session to share', function(_, _, session_fact, connection, location)
     local operations = connection.operations --[[@as OpencodeV1Operations]]
-    notify_promise(
-      operations.share_session(connection, session_fact.id, location, util.apply_path_map, util.apply_reverse_path_map),
-      function(response)
-        if response and response.share and response.share.url then
-          vim.fn.setreg('+', response.share.url)
-          vim.notify('Session link copied to clipboard successfully: ' .. response.share.url, vim.log.levels.INFO)
-          return
-        end
-        vim.notify('Session shared but no link received', vim.log.levels.WARN)
-      end,
-      'Failed to share session: '
-    )
+    notify_promise(operations.share_session(connection, session_fact.id, location), function(response)
+      if response and response.share and response.share.url then
+        vim.fn.setreg('+', response.share.url)
+        vim.notify('Session link copied to clipboard successfully: ' .. response.share.url, vim.log.levels.INFO)
+        return
+      end
+      vim.notify('Session shared but no link received', vim.log.levels.WARN)
+    end, 'Failed to share session: ')
   end)
 end
 
 function M.actions.unshare()
   return with_active_session('No active session to unshare', function(_, _, session_fact, connection, location)
     local operations = connection.operations --[[@as OpencodeV1Operations]]
-    notify_promise(
-      operations.unshare_session(
-        connection,
-        session_fact.id,
-        location,
-        util.apply_path_map,
-        util.apply_reverse_path_map
-      ),
-      function()
-        vim.notify('Session unshared successfully', vim.log.levels.INFO)
-      end,
-      'Failed to unshare session: '
-    )
+    notify_promise(operations.unshare_session(connection, session_fact.id, location), function()
+      vim.notify('Session unshared successfully', vim.log.levels.INFO)
+    end, 'Failed to unshare session: ')
   end)
 end
 
@@ -498,10 +497,13 @@ function M.actions.rename_session(current_session, new_title)
     vim.notify('No active session to rename', vim.log.levels.WARN)
     return Promise.new():resolve(nil)
   end
+  local native_location = not current_session
+      and (session.location or { directory = state.session.submission_target().server_directory })
+    or nil
   if not new_title or new_title == '' then
-    return require('opencode.ui.session_picker').rename(session)
+    return require('opencode.ui.session_picker').rename(session, native_location)
   end
-  return session_runtime.rename_session(session, new_title):catch(function(err)
+  return session_runtime.rename_session(session, new_title, native_location):catch(function(err)
     vim.schedule(function()
       vim.notify('Failed to rename session: ' .. vim.inspect(err), vim.log.levels.ERROR)
     end)
@@ -550,17 +552,9 @@ function M.actions.undo(message_id)
       return
     end
 
-    run_api_action_with_checktime(
-      (observation --[[@as OpencodeV1Observation]]):revert_message(
-        target.id,
-        util.apply_path_map,
-        util.apply_reverse_path_map
-      ),
-      'Failed to undo last message: ',
-      function()
-        require('opencode.ui.input_window').refill_prompt_from_message(target)
-      end
-    )
+    run_api_action_with_checktime(observation:revert_message(target.id), 'Failed to undo last message: ', function()
+      require('opencode.ui.input_window').refill_prompt_from_message(target)
+    end)
   end)
 end
 
@@ -623,24 +617,11 @@ function M.actions.redo()
       return
     end
     if not next_message_id then
-      run_api_action_with_checktime(
-        (observation --[[@as OpencodeV1Observation]]):unrevert_messages(
-          util.apply_path_map,
-          util.apply_reverse_path_map
-        ),
-        'Failed to redo message: '
-      )
+      run_api_action_with_checktime(observation:unrevert_messages(), 'Failed to redo message: ')
       return
     end
 
-    run_api_action_with_checktime(
-      (observation --[[@as OpencodeV1Observation]]):revert_message(
-        next_message_id,
-        util.apply_path_map,
-        util.apply_reverse_path_map
-      ),
-      'Failed to redo message: '
-    )
+    run_api_action_with_checktime(observation:revert_message(next_message_id), 'Failed to redo message: ')
   end)
 end
 
@@ -677,33 +658,27 @@ end
 ---@param message_id? string
 ---@param open_in_new_tab? boolean|string
 function M.actions.fork_session(message_id, open_in_new_tab)
-  return with_active_session('No active session to fork', function(_, observation, session_fact, _, location)
+  return with_active_session('No active session to fork', function(_, observation, session_fact)
     local target = message_id and find_entry(observation, message_id) or find_last_user_entry(observation, session_fact)
     if not target or target.kind ~= 'user' then
       vim.notify('No user message to fork from', vim.log.levels.WARN)
       return
     end
 
-    session_runtime
-      .fork_session(vim.tbl_extend('force', session_fact, { location = location }), target.id)
-      :and_then(function(response)
-        ---@cast response table|nil
-        vim.schedule(function()
-          if response and response.id then
-            vim.notify('Session forked successfully. New session ID: ' .. response.id, vim.log.levels.INFO)
-            if open_in_new_tab == true or open_in_new_tab == 'tab' then
-              session_runtime.open_session_in_tab(response)
-            else
-              session_runtime.select_session(response.id)
-            end
-          else
-            vim.notify('Session forked but no new session ID received', vim.log.levels.WARN)
-          end
-        end)
-      end)
-      :catch(function(err)
-        notify_error('Failed to fork session: ', err)
-      end)
+    local origin = state.session.submission_target()
+    local fork = Promise.spawn(function()
+      local response = session_runtime.fork_session(session_fact, target.id, origin):await()
+      assert(response and response.id, 'No new session ID received')
+      if open_in_new_tab == true or open_in_new_tab == 'tab' then
+        session_runtime.open_session_in_tab(response):await()
+      else
+        session_runtime.select_session(response):await()
+      end
+      vim.notify('Session forked successfully. New session ID: ' .. response.id, vim.log.levels.INFO)
+    end)
+    fork:catch(function(err)
+      notify_error('Failed to fork or open session: ', err)
+    end)
   end)
 end
 

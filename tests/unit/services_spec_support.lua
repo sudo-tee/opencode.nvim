@@ -3,6 +3,12 @@ local store = require('opencode.state.store')
 local Promise = require('opencode.promise')
 local M = {}
 
+function M.successful_submission(message)
+  local result = { kind = 'reply', input_id = 'msg-user', message = message or { id = 'msg-reply' } }
+  result.completion = Promise.new():resolve(vim.tbl_extend('force', {}, result))
+  return Promise.new():resolve(result)
+end
+
 function M.mock_connection()
   local connection = { protocol = 'v1', operations = {}, observations = {}, session_facts = {} }
   connection.url = 'http://127.0.0.1:4000'
@@ -45,17 +51,16 @@ function M.mock_connection()
     end
     local fact =
       vim.tbl_deep_extend('force', { id = ref.id, location = ref.location }, self.session_facts[ref.id] or {})
+    ---@cast fact table
+    local observed = require('opencode.protocols.observation').new_state(fact)
+    observed.sync.session.state = 'current'
     local observation = {
-      _state = {
-        session = fact,
-        entries_by_id = {},
-        entry_order = {},
-        sync = { session = { state = 'current' } },
-      },
-      submit = function(_, _input)
-        local result = { kind = 'reply', input_id = 'msg-user', message = { id = 'msg-reply' } }
-        result.completion = Promise.new():resolve(vim.tbl_extend('force', {}, result))
-        return Promise.new():resolve(result)
+      _state = observed,
+      submit = function(self, _, _, _, dispatch)
+        if self._connection.protocol == 'v2' and dispatch and not dispatch() then
+          return Promise.new():resolve(false)
+        end
+        return M.successful_submission()
       end,
       interrupt = function()
         return Promise.new():resolve(true)
@@ -92,6 +97,37 @@ function M.mock_connection()
   end
   state.jobs.set_server(connection)
   return connection
+end
+
+function M.review_comment(file, session_id, code)
+  return {
+    id = 17,
+    file = file,
+    session_id = session_id,
+    side = 'after',
+    start_line = 1,
+    end_line = 1,
+    anchor_side_line = 1,
+    context_before = {},
+    context_after = {},
+    code = code,
+    comment = 'version-one',
+  }
+end
+
+function M.record_submissions(observation, first_admission)
+  local requests, submit = {}, observation.submit
+  observation.submit = function(self, request, selected, bind, dispatch)
+    requests[#requests + 1] = request
+    if #requests == 1 and first_admission then
+      if self._connection.protocol == 'v2' and dispatch then
+        assert(dispatch())
+      end
+      return first_admission
+    end
+    return submit(self, request, selected, bind, dispatch)
+  end
+  return requests
 end
 
 function M.snapshot_state()

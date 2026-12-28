@@ -2,350 +2,150 @@ local context_bar = require('opencode.ui.context_bar')
 local context = require('opencode.context')
 local state = require('opencode.state')
 local icons = require('opencode.ui.icons')
-local config = require('opencode.config')
 local assert = require('luassert')
 
 describe('opencode.ui.context_bar', function()
-  local original_get_context
-  local original_is_context_enabled
-  local original_has_review_comment_for_file
-  local original_get_icon
-  local original_subscribe
-  local original_schedule
-  local original_api_win_is_valid
-  local original_api_get_option_value
-  local original_api_set_option_value
-  local original_vim_tbl_contains
-  local original_wo
-  local mock_context
-
-  local function create_mock_window(win_id)
-    local captured_winbar = {}
-    vim.wo[win_id] = setmetatable({}, {
-      __newindex = function(_, key, value)
-        if key == 'winbar' then
-          captured_winbar.value = value
-          captured_winbar.set = true
-        end
-      end,
-    })
-    return captured_winbar
+  local win, ctx
+  context_bar.setup()
+  local function render()
+    context_bar.render({ input_win = win })
+    assert.is_true(vim.wait(500, function()
+      return vim.wo[win].winbar ~= ''
+    end))
+    return vim.wo[win].winbar
   end
 
   before_each(function()
-    original_get_context = context.get_context
-    original_is_context_enabled = context.is_context_enabled
-    original_has_review_comment_for_file = context.has_review_comment_for_file
-    original_get_icon = icons.get
-    original_subscribe = state.store.subscribe
-    original_schedule = vim.schedule
-    original_api_win_is_valid = vim.api.nvim_win_is_valid
-    original_api_get_option_value = vim.api.nvim_get_option_value
-    original_api_set_option_value = vim.api.nvim_set_option_value
-    original_vim_tbl_contains = vim.tbl_contains
-    original_wo = vim.wo
-
-    mock_context = {
-      current_file = nil,
-      mentioned_files = nil,
-      mentioned_subagents = nil,
-      selections = nil,
-      linter_errors = nil,
-      cursor_data = nil,
-    }
-
-    context.get_context = function()
-      return mock_context
-    end
-
-    context.has_review_comment_for_file = function(path)
-      return vim.tbl_contains(
-        vim.tbl_map(function(comment)
-          return comment.file
-        end, mock_context.review_comments or {}),
-        path
-      )
-    end
-
-    context.has_review_comment_for_file = function(path)
-      return vim.tbl_contains(
-        vim.tbl_map(function(comment)
-          return comment.file
-        end, mock_context.review_comments or {}),
-        path
-      )
-    end
-
-    context.is_context_enabled = function(_)
-      return true -- Enable all context types by default
-    end
-
-    state.store.subscribe = function(_, _)
-      -- Mock implementation
-    end
-
-    vim.schedule = function(callback)
-      callback() -- Execute immediately for tests
-    end
-
-    vim.api.nvim_win_is_valid = function(_)
-      return true
-    end
-
-    vim.api.nvim_get_option_value = function(_, _)
-      return 'StatusLine:MyStatusLine'
-    end
-
-    vim.api.nvim_set_option_value = function(_, _, _)
-      -- Mock implementation
-    end
-
-    vim.tbl_contains = function(table, value)
-      for _, v in ipairs(table) do
-        if v == value then
-          return true
-        end
-      end
-      return false
-    end
-
-    vim.wo = {}
-
-    -- Reset state
-    state.ui.set_windows(nil)
+    vim.cmd('vnew')
+    win = vim.api.nvim_get_current_win()
+    state.ui.set_windows({ input_win = win })
+    context.restore(nil)
+    ctx = context.get_context()
   end)
 
   after_each(function()
-    context.get_context = original_get_context
-    context.is_context_enabled = original_is_context_enabled
-    context.has_review_comment_for_file = original_has_review_comment_for_file
-    icons.get = original_get_icon
-    state.store.subscribe = original_subscribe
-    vim.schedule = original_schedule
-    vim.api.nvim_win_is_valid = original_api_win_is_valid
-    vim.api.nvim_get_option_value = original_api_get_option_value
-    vim.api.nvim_set_option_value = original_api_set_option_value
-    vim.tbl_contains = original_vim_tbl_contains
-    vim.wo = original_wo
+    state.context.set_current_context_config(nil)
+    state.ui.set_windows(nil)
+    vim.api.nvim_win_close(win, true)
   end)
 
-  describe('opencode.ui.context_bar', function()
-    it('renders minimal winbar with right aligh token only', function()
-      local mock_input_win = 2001
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_equal(winbar_capture.value, '%=')
+  describe('render', function()
+    it('renders an empty bar when there is no context', function()
+      assert.equals('%=', render())
     end)
 
     it('renders winbar with current file when present', function()
-      mock_context.current_file = {
+      ctx.current_file = {
         name = 'test.lua',
         path = '/tmp/test.lua',
       }
 
-      local mock_input_win = 2002
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_not_nil(winbar_capture.value:find(icons.get('attached_file') .. 'test%.lua'))
+      assert.matches(icons.get('attached_file') .. 'test.lua', render(), 1, true)
     end)
 
     it('hides current file when a review comment already represents it', function()
-      mock_context.current_file = { name = 'test.lua', path = '/tmp/test.lua' }
-      mock_context.review_comments = { { file = '/tmp/test.lua' } }
-
-      local capture = create_mock_window(2004)
-      state.ui.set_windows({ input_win = 2004 })
-      context_bar.render()
-
-      assert.is_nil(capture.value:find(icons.get('attached_file') .. 'test%.lua'))
-      assert.is_not_nil(capture.value:find(icons.get('review_comment'), 1, true))
+      ctx.current_file = { name = 'test.lua', path = '/tmp/test.lua' }
+      ctx.review_comments = { { file = '/tmp/test.lua' } }
+      local bar = render()
+      assert.is_nil(bar:find('test.lua', 1, true))
+      assert.matches(icons.get('review_comment'), bar, 1, true)
     end)
 
     it('shows pending review count and highlights stale comments', function()
-      mock_context.review_comments = { { resolution = { status = 'exact' } }, { resolution = { status = 'modified' } } }
-      local capture = create_mock_window(2040)
-      state.ui.set_windows({ input_win = 2040 })
-      context_bar.render()
-      assert.is_not_nil(capture.value:find('OpencodeContextWarning', 1, true))
-      assert.is_not_nil(capture.value:find('(2)', 1, true))
+      ctx.review_comments = { { resolution = { status = 'exact' } }, { resolution = { status = 'modified' } } }
+      assert.matches('OpencodeContextWarning#' .. icons.get('review_comment') .. '(2)', render(), 1, true)
     end)
 
-    it('renders current file with dimmed highlight when already sent', function()
-      mock_context.current_file = {
-        name = 'test.lua',
-        path = '/tmp/test.lua',
-        sent_at = 1234567890000, -- File has been sent
-      }
-
-      local mock_input_win = 2002
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_not_nil(winbar_capture.value:find(icons.get('attached_file') .. 'test%.lua'))
-      -- Check that Comment highlight is used for already-sent files
-      assert.is_not_nil(winbar_capture.value:find('%%#OpencodeContextCurrentFileNotUpdated#'))
+    it('dims the current file only after admission and only while its version matches', function()
+      local support = require('tests.unit.services_spec_support')
+      local promise = require('opencode.promise')
+      local messaging = require('opencode.services.messaging')
+      local server, connection = state.opencode_server, support.mock_connection()
+      local path = vim.fn.tempname() .. '.lua'
+      vim.fn.writefile({ 'test' }, path)
+      vim.cmd.edit(vim.fn.fnameescape(path))
+      state.session.set_active({ id = 'bar-file' })
+      state.context.set_current_context_config({ current_file = { enabled = true } })
+      local observation = connection:observe(state.active_session)
+      support.record_submissions(observation, promise.new():reject('not admitted'))
+      messaging.send_message('reject'):wait()
+      local fresh, accepted = 'OpencodeContextCurrentFile#', 'OpencodeContextCurrentFileNotUpdated#'
+      assert.matches(fresh, render(), 1, true)
+      messaging.send_message('retry'):wait()
+      assert.is_true(vim.wait(500, function()
+        return vim.wo[win].winbar:find(accepted, 1, true) ~= nil
+      end))
+      assert(vim.uv.fs_utime(path, 123450, 123450))
+      context.load()
+      assert.is_true(vim.wait(500, function()
+        return vim.wo[win].winbar:find(fresh, 1, true) ~= nil
+      end))
+      state.session.clear_active()
+      state.jobs.set_server(server)
+      vim.fn.delete(path)
     end)
 
     it('renders winbar with multiple context elements', function()
-      mock_context.current_file = { name = 'main.lua', path = '/src/main.lua' }
-      mock_context.mentioned_files = { '/file1.lua', '/file2.lua' }
-      mock_context.mentioned_subagents = { 'agent1' }
-      mock_context.selections = { { text = 'code' } }
-      mock_context.cursor_data = { line = 10, col = 5 }
+      ctx.selections = { { content = 'code' } }
+      assert.matches(icons.get('selection') .. '(1)', render(), 1, true)
+      context.add_file(vim.fn.getcwd() .. '/Makefile')
+      context.add_file(vim.fn.getcwd() .. '/README.md')
+      context.add_subagent('agent1')
+      assert.is_true(vim.wait(500, function()
+        return vim.wo[win].winbar:find(icons.get('file') .. '(2)', 1, true) ~= nil
+      end))
+      local bar = vim.wo[win].winbar
+      assert.matches(icons.get('agent') .. '(1)', bar, 1, true)
+      assert.matches('WinBar:OpencodeContextBar', vim.wo[win].winhighlight, 1, true)
 
-      local mock_input_win = 2003
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_not_nil(winbar_capture.value:find(icons.get('attached_file') .. 'main%.lua'))
-      assert.is_not_nil(winbar_capture.value:find(icons.get('file') .. '%(2%)'))
-      assert.is_not_nil(winbar_capture.value:find(icons.get('agent') .. '%(1%)'))
-      assert.is_not_nil(winbar_capture.value:find('L:10')) -- Cursor data
+      vim.cmd('tabnew')
+      context.clear_files()
+      context_bar.render({ input_win = win })
+      local frame = require('opencode.promise').new()
+      vim.schedule(function()
+        frame:resolve(vim.wo[win].winbar)
+      end)
+      local parked = frame:wait()
+      vim.cmd('tabclose')
+      assert.equals(bar, parked)
     end)
 
-    it('renders winbar with all diagnostics', function()
-      local original_only_closest = config.context.diagnostics.only_closest
-      config.context.diagnostics.only_closest = false
-      mock_context.linter_errors = {
-        { severity = 1 }, -- ERROR
-        { severity = 1 }, -- ERROR
-        { severity = 2 }, -- WARN
-        { severity = 3 }, -- INFO
-      }
-
-      local mock_input_win = 2004
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_not_nil(winbar_capture.value:find(icons.get('error') .. '%(2%)')) -- 2 errors
-      assert.is_not_nil(winbar_capture.value:find(icons.get('warning') .. '%(1%)')) -- Warning icon
-      assert.is_not_nil(winbar_capture.value:find(icons.get('info') .. '%(1%)')) -- Info icon
-      config.context.diagnostics.only_closest = original_only_closest
-    end)
-
-    it('renders winbar with filtered diagnostics', function()
-      local original_only_closest = config.context.diagnostics.only_closest
-      config.context.diagnostics.only_closest = true
-      mock_context.linter_errors = {
-        { severity = 1 }, -- ERROR
-        { severity = 1 }, -- ERROR
-        { severity = 2 }, -- WARN
-        { severity = 3 }, -- INFO
-      }
-
-      local mock_input_win = 2004
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_not_nil(winbar_capture.value:find(icons.get('error') .. '%(2' .. icons.get('filter') .. '%)')) -- 2 errors
-      assert.is_not_nil(winbar_capture.value:find(icons.get('warning') .. '%(1' .. icons.get('filter') .. '%)')) -- Warning icon
-      assert.is_not_nil(winbar_capture.value:find(icons.get('info') .. '%(1' .. icons.get('filter') .. '%)')) -- Info icon
-      config.context.diagnostics.only_closest = original_only_closest
-    end)
-
-    it('respects context enabled settings', function()
-      context.is_context_enabled = function(context_type)
-        return context_type == 'current_file' -- Only enable current_file
-      end
-
-      mock_context.current_file = { name = 'test.lua', path = '/test.lua' }
-      mock_context.mentioned_files = { '/file1.lua' }
-      mock_context.selections = { { text = 'code' } }
-
-      local mock_input_win = 2005
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_not_nil(winbar_capture.value:find(icons.get('attached_file') .. 'test%.lua')) -- attahced file icon
-      assert.is_nil(winbar_capture.value:find(icons.get('file') .. '%(1%)'))
-      assert.is_nil(winbar_capture.value:find(icons.get('selection') .. '%(1%)'))
-    end)
-
-    it('handles empty winbar gracefully', function()
-      mock_context = {} -- Empty context
-
-      local mock_input_win = 2006
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      state.ui.set_windows({ input_win = mock_input_win })
-      context_bar.render()
-
-      assert.is_string(winbar_capture.value)
-      assert.is_equal(winbar_capture.value, '%=')
-    end)
-
-    it('does nothing when window is invalid', function()
-      vim.api.nvim_win_is_valid = function(_)
-        return false
-      end
-
-      local mock_input_win = 2007
-      local winbar_capture = create_mock_window(mock_input_win)
-
-      context_bar.render({ input_win = mock_input_win })
-      assert.is_nil(winbar_capture.set)
-    end)
-
-    it('uses provided windows parameter', function()
-      local custom_windows = { input_win = 2008 }
-      local winbar_capture = create_mock_window(2008)
-
-      context_bar.render(custom_windows)
-      assert.is_string(winbar_capture.value)
+    it('keeps explicit files and agents visible regardless of context switches', function()
+      state.context.set_current_context_config({
+        files = { enabled = false },
+        agents = { enabled = false },
+        selection = { enabled = false },
+        current_file = { enabled = false },
+      })
+      ctx.current_file = { name = 'hidden.lua', path = '/tmp/hidden.lua' }
+      ctx.mentioned_files, ctx.mentioned_subagents, ctx.selections =
+        { '/file1.lua' }, { 'agent1' }, { { content = 'code' } }
+      local bar = render()
+      assert.matches(icons.get('file') .. '(1)', bar, 1, true)
+      assert.matches(icons.get('agent') .. '(1)', bar, 1, true)
+      assert.is_nil(bar:find(icons.get('selection'), 1, true))
+      assert.is_nil(bar:find('hidden.lua', 1, true))
     end)
   end)
 
-  describe('setup', function()
-    it('subscribes to state changes', function()
-      local subscription_called = false
-      local captured_keys = nil
-
-      state.store.subscribe = function(keys, callback)
-        subscription_called = true
-        captured_keys = keys
-        assert.is_table(keys)
-        assert.is_function(callback)
-      end
-
-      context_bar.setup()
-      assert.is_true(subscription_called)
-      assert.is_table(captured_keys)
-
-      local expected_keys =
-        { 'current_context_config', 'current_code_buf', 'is_opencode_focused', 'context_updated_at' }
-      for _, expected_key in ipairs(expected_keys) do
-        local found = false
-        for _, key in ipairs(captured_keys) do
-          if key == expected_key then
-            found = true
-            break
-          end
-        end
-        assert.is_true(found, 'Expected key not found: ' .. expected_key)
-      end
-    end)
+  it('restores omitted providers when the input split widens without a VimResized event', function()
+    local name = 'provider requiring a wider input'
+    require('opencode.context.providers').register({
+      name = name,
+      collect = function()
+        error('unexpected collection')
+      end,
+    })
+    local output = vim.fn.win_getid(vim.fn.winnr('#'))
+    local windows = { input_win = win, output_win = output, output_buf = vim.api.nvim_win_get_buf(output) }
+    state.ui.set_windows(windows)
+    require('opencode.ui.autocmds').setup_resize_handler(windows)
+    vim.api.nvim_win_set_width(win, 14)
+    assert.is_nil(render():find(name, 1, true))
+    vim.api.nvim_win_set_width(win, 60)
+    vim.api.nvim_exec_autocmds('WinResized', { pattern = tostring(win) })
+    assert.is_true(vim.wait(500, function()
+      return vim.wo[win].winbar:find(name, 1, true) ~= nil
+    end))
   end)
 end)

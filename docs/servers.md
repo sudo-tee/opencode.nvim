@@ -86,7 +86,8 @@ require('opencode').setup({
 
 `path_map` is either a base path on the server or a function that turns a local
 path into a server path. `reverse_path_map` does the opposite, for paths the
-server sends back. For Neovim on Windows with OpenCode in WSL:
+server sends back. If a custom function changes directories, provide its inverse
+so the session picker can open server paths locally. For Neovim on Windows with OpenCode in WSL:
 
 ```lua
 require('opencode').setup({

@@ -21,28 +21,7 @@ local skill_source = {
       return {}
     end
 
-    local state = require('opencode.state')
-    local connection = state and state.opencode_server
-    if not connection or not connection.operations then
-      return {}
-    end
-
-    local ok, skills = pcall(function()
-      local util = require('opencode.util')
-      return connection.operations
-        .list_skills(
-          connection,
-          { directory = state.current_cwd or vim.fn.getcwd() },
-          util.apply_path_map,
-          util.apply_reverse_path_map
-        )
-        :await()
-    end)
-    if not ok or not skills then
-      return {}
-    end
-    ---@cast skills OpencodeSkill[]
-
+    local skills = require('opencode.config_file').get_skills():await()
     local items = {}
 
     for _, skill in ipairs(skills) do

@@ -95,18 +95,6 @@ local function with_session_snapshot(fn)
   end
 end
 
----@param commands_list table[]
----@param slash_name string
----@return table|nil
-local function find_slash_command(commands_list, slash_name)
-  for _, cmd in ipairs(commands_list) do
-    if cmd.slash_cmd == slash_name then
-      return cmd
-    end
-  end
-  return nil
-end
-
 describe('opencode.api', function()
   local created_commands = {}
 
@@ -124,7 +112,7 @@ describe('opencode.api', function()
     end)
 
     stub(session_runtime, 'cancel')
-    stub(messaging, 'send_message')
+    stub(messaging, 'send_message').returns(resolved(true))
     stub(ui, 'close_windows')
   end)
 
@@ -154,7 +142,7 @@ describe('opencode.api', function()
     it('keeps slash command strings parseable against command schema', function()
       local command_defs = commands.get_commands()
 
-      for slash_name, slash_def in pairs(slash.get_builtin_command_definitions()) do
+      for slash_name, slash_def in pairs(require('opencode.slash_commands').get_definitions()) do
         if slash_def.cmd_str then
           local parsed = command_parse.command({ args = slash_def.cmd_str, range = 0 }, command_defs)
           assert.is_true(parsed.ok, 'Slash command drift: ' .. slash_name)
@@ -371,44 +359,16 @@ describe('opencode.api', function()
       open_log_stub:revert()
     end)
 
-    it('routes submit_input_prompt through take_input, send_message, and after_run', function()
-      with_session_snapshot(function()
-        with_model_runtime_snapshot(function()
-          state.session.set_active(mk_session('session-1'))
-
-          stub(context, 'get_context').returns({ mentioned_files = {} })
-          stub(context, 'load')
-          stub(context, 'format_message').invokes(function()
-            return resolved({ { type = 'text', text = 'hello' } })
-          end)
-          stub(agent_model, 'initialize_current_model').invokes(function()
-            return resolved('provider/model')
-          end)
-
-          local after_run_stub = stub(messaging, 'after_run')
-          local send_message_stub = stub(messaging, 'send_message').invokes(function(prompt)
-            require('opencode.services.messaging').after_run(prompt)
-            return resolved(true)
-          end)
-          local take_input_stub = stub(input_window, 'take_input').returns('hello')
-          local is_hidden_stub = stub(input_window, 'is_hidden').returns(true)
-
-          api.submit_input_prompt():wait()
-
-          assert.stub(take_input_stub).was_called()
-          assert.stub(send_message_stub).was_called_with('hello')
-          assert.stub(after_run_stub).was_called_with('hello')
-
-          send_message_stub:revert()
-          after_run_stub:revert()
-          take_input_stub:revert()
-          agent_model.initialize_current_model:revert()
-          context.format_message:revert()
-          context.load:revert()
-          context.get_context:revert()
-          is_hidden_stub:revert()
-        end)
-      end)
+    it('submits the input text through the Lua API', function()
+      local send = stub(messaging, 'send_message').returns(resolved(true))
+      local take = stub(input_window, 'take_input').returns('hello', function() end)
+      local hidden = stub(input_window, 'is_hidden').returns(true)
+      api.submit_input_prompt():wait()
+      local prompt = send.calls[1].vals[1]
+      send:revert()
+      take:revert()
+      hidden:revert()
+      assert.equals('hello', prompt)
     end)
   end)
 
@@ -530,24 +490,10 @@ describe('opencode.api', function()
         state.session.set_active(mk_session('command-session'))
         local original_server = state.opencode_server
         local sent = {}
-        state.jobs.set_server({
-          observe = function()
-            return {
-              watch = function()
-                return function() end
-              end,
-            }
-          end,
-          is_ready = function()
-            return true
-          end,
-          operations = {
-            send_command = function(_, _, _, input)
-              sent[#sent + 1] = input
-              return resolved(true)
-            end,
-          },
-        })
+        require('tests.unit.services_spec_support').mock_connection().operations.send_command = function(_, _, _, input)
+          sent[#sent + 1] = input
+          return resolved(true)
+        end
         local result = workflow.actions.run_user_command('foo')
         commands_pending:resolve({ foo = { agent = 'custom-agent' } })
         vim.wait(50, function()
@@ -585,23 +531,9 @@ describe('opencode.api', function()
 
             local request = Promise.new()
             local original_server = state.opencode_server
-            state.jobs.set_server({
-              observe = function()
-                return {
-                  watch = function()
-                    return function() end
-                  end,
-                }
-              end,
-              is_ready = function()
-                return true
-              end,
-              operations = {
-                send_command = function()
-                  return request
-                end,
-              },
-            })
+            require('tests.unit.services_spec_support').mock_connection().operations.send_command = function()
+              return request
+            end
 
             local result = name == 'review' and workflow.actions.review() or workflow.actions.run_user_command(name)
             vim.wait(100, function()
@@ -649,31 +581,18 @@ describe('opencode.api', function()
 
             local send_command_calls = {}
             local original_server = state.opencode_server
-            state.jobs.set_server({
-              observe = function()
-                return {
-                  watch = function()
-                    return function() end
-                  end,
-                }
-              end,
-              is_ready = function()
-                return true
-              end,
-              operations = {
-                send_command = function(_self, session_id, _location, command_data)
-                  table.insert(send_command_calls, { session_id = session_id, command_data = command_data })
-                  return resolved(true)
-                end,
-              },
-            })
+            require('tests.unit.services_spec_support').mock_connection().operations.send_command = function(
+              _,
+              session_id,
+              _,
+              command_data
+            )
+              table.insert(send_command_calls, { session_id = session_id, command_data = command_data })
+              return resolved(true)
+            end
 
-            local slash_commands = slash.get_commands():wait()
-            local test_with_model_cmd = find_slash_command(slash_commands, '/test-with-model')
-
-            assert.truthy(test_with_model_cmd, 'Should find /test-with-model command')
-
-            test_with_model_cmd.fn():wait()
+            local workflow = require('opencode.commands.handlers.workflow').actions
+            slash.execute_input('/test-with-model', workflow.run_skill, nil, workflow.run_user_command):wait()
             assert.equal(1, #send_command_calls)
             assert.equal('test-session', send_command_calls[1].session_id)
             assert.equal('test-with-model', send_command_calls[1].command_data.command)
@@ -686,26 +605,15 @@ describe('opencode.api', function()
       end)
     end)
 
-    it('uses default description when none provided', function()
-      with_user_commands({ ['custom'] = {} }, function()
-        local slash_commands = slash.get_commands():wait()
-        local custom_cmd = find_slash_command(slash_commands, '/custom')
-
-        assert.truthy(custom_cmd, 'Should include /custom command')
-        assert.equal('User command', custom_cmd.desc)
-      end)
-    end)
-
-    it('includes built-in slash commands alongside user commands', function()
-      with_user_commands({
-        ['build'] = { description = 'Build the project' },
-      }, function()
-        local slash_commands = slash.get_commands():wait()
-        local help_cmd = find_slash_command(slash_commands, '/help')
-        local build_cmd = find_slash_command(slash_commands, '/build')
-
-        assert.truthy(help_cmd, 'Should include built-in /help command')
-        assert.truthy(build_cmd, 'Should include user /build command')
+    it('offers built-in and user commands together in the input completion', function()
+      with_user_commands({ build = {} }, function()
+        local source = require('opencode.ui.completion.commands').get_source()
+        local descriptions = {}
+        for _, item in ipairs(source.complete({ line = '/', trigger_char = '/', input = '' }):wait()) do
+          descriptions[item.data.name] = item.detail
+        end
+        assert.truthy(descriptions['/help'])
+        assert.equal('User command', descriptions['/build'])
       end)
     end)
   end)

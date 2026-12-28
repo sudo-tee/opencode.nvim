@@ -15,6 +15,7 @@ describe('opencode.setup recipes', function()
     'opencode.ui.program_status',
     'opencode.context',
     'opencode.ui.context_bar',
+    'opencode.context.derived_recipe',
   }
   local module_names = vim.list_extend(vim.deepcopy(setup_modules), {
     'opencode',
@@ -73,7 +74,7 @@ describe('opencode.setup recipes', function()
     opencode.setup()
 
     assert.same(config.defaults, config.values)
-    assert.equal('opencode.ui.context_bar', calls[#calls])
+    assert.equal('opencode.context.derived_recipe', calls[#calls])
   end)
 
   it('applies recipe defaults before initialization and runs hooks afterward in order', function()
@@ -91,7 +92,7 @@ describe('opencode.setup recipes', function()
           opts = { default_mode = 'plan', keymap_prefix = '<leader>r' },
           setup = function(module)
             assert.equal(opencode, module)
-            assert.equal('opencode.ui.context_bar', calls[#calls])
+            assert.equal('opencode.context.derived_recipe', calls[#calls])
             calls[#calls + 1] = 'recipe a'
           end,
         },
@@ -170,7 +171,7 @@ describe('opencode.setup recipes', function()
     end, 'recipe hook failed')
     opencode.setup()
 
-    assert.equal('opencode.ui.context_bar', calls[#calls])
+    assert.equal('opencode.context.derived_recipe', calls[#calls])
     assert.equal(1, count)
   end)
 end)

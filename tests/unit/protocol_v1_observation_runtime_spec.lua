@@ -910,6 +910,7 @@ describe('V1 protocol Observation runtime', function()
       text = '中😀@review @file',
       context = {
         { text = 'buffer text', source = { kind = 'buffer', file_name = 'draft.lua' } },
+        { text = '```\nexcerpt\n```\n\nComment:\nwhy?', source = { kind = 'provider', file_name = 'man:a:b' } },
       },
       files = {
         { bytes = 'raw', media_type = 'text/plain', name = 'note.txt' },
@@ -933,14 +934,20 @@ describe('V1 protocol Observation runtime', function()
     assert.equals('high', input.variant)
     assert.equals('be precise', input.system)
     assert.same({ context_type = 'file-content', filename = 'draft.lua' }, input.parts[1].metadata)
-    assert.equals('data:text/plain;base64,' .. vim.base64.encode('raw'), input.parts[2].url)
+    assert.same({
+      type = 'text',
+      text = '```\nexcerpt\n```\n\nComment:\nwhy?',
+      synthetic = true,
+      metadata = { context_type = 'provider', filename = 'man:a:b' },
+    }, input.parts[2])
+    assert.equals('data:text/plain;base64,' .. vim.base64.encode('raw'), input.parts[3].url)
     assert.same({
       type = 'file',
       path = '/server/project/main file.lua',
       text = { value = '@file', start = 11, ['end'] = 16 },
-    }, input.parts[3].source)
-    assert.same({ value = '@review', start = 3, ['end'] = 10 }, input.parts[4].source)
-    assert.same({ type = 'text', text = '中😀@review @file' }, input.parts[5])
+    }, input.parts[4].source)
+    assert.same({ value = '@review', start = 3, ['end'] = 10 }, input.parts[5].source)
+    assert.same({ type = 'text', text = '中😀@review @file' }, input.parts[6])
 
     server.submits[1].request:resolve(response('ses-wire', 'msg-user', input.messageID, 'user', 2, 'stop'))
     assert.equals('accepted', result:wait().kind)
@@ -1163,57 +1170,58 @@ describe('V1 protocol Observation runtime', function()
 
   it('commits authoritative revert responses before publishing session changes', function()
     local connection = runtime()
+    local config, state = require('opencode.config'), require('opencode.state')
+    local previous, previous_server, previous_session =
+      config.server.path_map, state.opencode_server, state.active_session
+    local host = vim.fn.getcwd()
+    local native = host .. '/remote'
+    config.server.path_map = native
+    state.jobs.set_server(connection)
+    state.session.set_active({ id = 'ses-revert', location = { directory = host } })
     local calls = {}
     local function session(revert)
       return {
         id = 'ses-revert',
         slug = 'revert',
         title = 'Revert',
-        directory = '/server/project',
+        directory = native,
         projectID = 'project-1',
         version = '1.18.30',
         time = { created = 1, updated = 2 },
         revert = revert,
       }
     end
-    connection.operations.revert_message = function(_, session_id, location, input, path_map, reverse_path_map)
-      calls[#calls + 1] = { 'revert', session_id, location, input, path_map, reverse_path_map }
-      return resolved(session({ messageID = input.messageID, diff = 'diff' }))
-    end
-    connection.operations.unrevert_messages = function(_, session_id, location, path_map, reverse_path_map)
-      calls[#calls + 1] = { 'unrevert', session_id, location, path_map, reverse_path_map }
-      return resolved(session(nil))
-    end
-    local observation = observe(connection, 'ses-revert')
+    local operations = require('opencode.protocols.v1.operations')
+    connection.operations.revert_message, connection.operations.unrevert_messages =
+      operations.revert_message, operations.unrevert_messages
+    local request = require('luassert.stub')(require('opencode.transport'), 'request', function(_, req)
+      calls[#calls + 1] = { req.path, vim.uri_decode(req.query) }
+      local revert = req.body and { messageID = vim.json.decode(req.body).messageID, diff = 'diff' }
+      return resolved({ status = 200, body = vim.json.encode(session(revert)) })
+    end)
+    local observation = state.session.active_observation()
     local stop = observation:watch({ 'files' }, function() end)
-    local path_map = function(path)
-      return path
-    end
-    local reverse_path_map = function(path)
-      return path
-    end
-
-    local revert = observation:revert_message('msg-1', path_map, reverse_path_map):wait()
-    assert.equals('msg-1', revert.messageID)
+    local view = observation:read()
+    view.entries_by_id['msg-1'] = { id = 'msg-1', kind = 'user', content = { { kind = 'text', text = 'hello' } } }
+    view.entry_order = { 'msg-1' }
+    local actions = require('opencode.commands.handlers.session').actions
+    actions.undo('msg-1')
+    assert.is_true(vim.wait(500, function()
+      return view.session.revert ~= nil
+    end))
     assert.equals('msg-1', observation:read().session.revert.messageID)
-    assert.is_true(observation:unrevert_messages(path_map, reverse_path_map):wait())
-    assert.is_nil(observation:read().session.revert)
+    actions.redo()
+    assert.is_true(vim.wait(500, function()
+      return view.session.revert == nil
+    end))
+    assert.equals(native, view.session.location.directory)
+    request:revert()
+    config.server.path_map = previous
+    state.jobs.set_server(previous_server)
+    state.session.set_active(previous_session)
     assert.same({
-      {
-        'revert',
-        'ses-revert',
-        { directory = '/server/project' },
-        { messageID = 'msg-1' },
-        path_map,
-        reverse_path_map,
-      },
-      {
-        'unrevert',
-        'ses-revert',
-        { directory = '/server/project' },
-        path_map,
-        reverse_path_map,
-      },
+      { '/session/ses-revert/revert', 'directory=' .. native },
+      { '/session/ses-revert/unrevert', 'directory=' .. native },
     }, calls)
     stop()
   end)

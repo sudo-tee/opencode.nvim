@@ -137,6 +137,10 @@ local function close_or_restore_output_window(windows)
     if state.current_code_buf and vim.api.nvim_buf_is_valid(state.current_code_buf) then
       pcall(vim.api.nvim_win_set_buf, win, state.current_code_buf)
     end
+    -- A picker can replace the original buffer before the panel closes.
+    if vim.api.nvim_win_get_buf(win) ~= windows.original_buf then
+      return
+    end
   else
     local tab = vim.api.nvim_win_get_tabpage(win)
     local layout = vim.fn.winlayout(vim.api.nvim_tabpage_get_number(tab))
@@ -430,6 +434,7 @@ function M.create_split_windows(windows)
   local main_win
   if windows.position == 'current' then
     main_win = vim.api.nvim_get_current_win()
+    windows.original_buf = vim.api.nvim_win_get_buf(main_win)
   else
     main_win = open_split(windows.position, 'vertical')
   end

@@ -270,6 +270,35 @@ describe('persist_state', function()
       end
     end)
 
+    it('preserves selected file window options when closing a current-window panel', function()
+      setup_ui({ position = 'current' })
+      create_code_file()
+
+      local dashboard = vim.api.nvim_create_buf(false, true)
+      vim.bo[dashboard].bufhidden = 'wipe'
+      vim.api.nvim_win_set_buf(code_win, dashboard)
+      vim.opt_local.number = false
+      vim.opt_local.cursorline = false
+      vim.opt_local.signcolumn = 'no'
+
+      windows = ui.create_windows()
+      state.ui.set_windows(windows)
+
+      vim.api.nvim_win_set_buf(code_win, code_buf)
+      state.ui.set_code_context(code_win, code_buf)
+      local expected = { number = true, cursorline = true, signcolumn = 'yes', statuscolumn = '%l' }
+      for opt, value in pairs(expected) do
+        vim.api.nvim_set_option_value(opt, value, { win = code_win, scope = 'local' })
+      end
+
+      ui.teardown_visible_windows(windows)
+      assert.equals(code_buf, vim.api.nvim_win_get_buf(code_win))
+      assert.is_nil(state.saved_window_options)
+      for opt, value in pairs(expected) do
+        assert.equals(value, vim.api.nvim_get_option_value(opt, { win = code_win }), opt)
+      end
+    end)
+
     for _, preserve in ipairs({ false, true }) do
       it('unlocks a surviving input window when ' .. (preserve and 'hiding' or 'closing'), function()
         setup_ui()

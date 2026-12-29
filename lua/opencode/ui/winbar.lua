@@ -17,7 +17,7 @@ function M.update_highlights(win_id, highlight)
   table.insert(parts, 'WinBar:' .. highlight)
   table.insert(parts, 'WinBarNC:' .. highlight)
 
-  vim.api.nvim_set_option_value('winhighlight', table.concat(parts, ','), { win = win_id })
+  vim.api.nvim_set_option_value('winhighlight', table.concat(parts, ','), { win = win_id, scope = 'local' })
 end
 
 return M

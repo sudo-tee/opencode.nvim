@@ -101,6 +101,23 @@ describe('visual selection buffer ownership', function()
 
       assert.equals('```\nscratch\n```', context.build_inline_selection_text())
     end)
+
+    it('does not add or format a whitespace-only visual selection', function()
+      local path = vim.fn.getcwd() .. '/README.md'
+      create_buffer(path, '', ' \t ')
+      vim.cmd('normal! V')
+
+      assert.is_false(context.add_visual_selection())
+      assert.is_nil(context.build_inline_selection_text())
+      assert.same({}, context.get_context().selections)
+    end)
+  end)
+
+  it('returns nil for a whitespace-only explicit range', function()
+    local buf = create_buffer('/tmp/opencode/selection-blank-range.md', '', '')
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '   ', '  ' })
+
+    assert.is_nil(base_context.get_current_selection(context_config, { start = 1, stop = 2 }, true))
   end)
 
   it('keeps legitimate single-character selections in the code buffer', function()

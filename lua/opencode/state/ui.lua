@@ -26,6 +26,7 @@ local store = require('opencode.state.store')
 ---@field tab_strip_buf integer|nil
 ---@field input_buf integer|nil
 ---@field output_buf integer|nil
+---@field original_buf integer|nil Buffer whose window options were saved in current-window mode
 ---@field output_was_at_bottom boolean|nil
 ---@field position 'right'|'left'|'current'|'float'|nil
 ---@field output_folds { ranges: {from: integer, to: integer}[] }|nil

@@ -449,6 +449,11 @@ local function open(opts)
       context.clear_selections()
     end
     if not ui.is_opencode_focused() then
+      -- Nothing tracks the code buffer while the panel is closed. Update it before
+      -- loading: the visual selection is gone once the panel takes focus.
+      if open_action ~= 'reuse_visible' then
+        state.ui.set_code_context(vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf())
+      end
       context.load()
     end
     if open_action ~= 'reuse_visible' and opts.focus ~= 'output' then

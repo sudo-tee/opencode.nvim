@@ -189,7 +189,7 @@ function M.add_visual_selection(range)
     return false
   end
 
-  local current_selection = BaseContext.get_current_selection(nil, range)
+  local current_selection = BaseContext.get_current_selection(nil, range, true)
   if not current_selection then
     vim.notify('No visual selection found', vim.log.levels.WARN)
     return false
@@ -226,7 +226,7 @@ end
 function M.build_inline_selection_text(range)
   local buf = vim.api.nvim_get_current_buf()
 
-  local current_selection = BaseContext.get_current_selection(nil, range)
+  local current_selection = BaseContext.get_current_selection(nil, range, true)
   if not current_selection then
     vim.notify('No visual selection found', vim.log.levels.WARN)
     return nil

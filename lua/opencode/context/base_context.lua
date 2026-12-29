@@ -188,8 +188,9 @@ end
 
 ---@param context_config? OpencodeContextConfig
 ---@param range? OpencodeSelectionRange
+---@param explicit? boolean The user ran a command on this selection, so read it from any buffer
 ---@return table|nil
-function M.get_current_selection(context_config, range)
+function M.get_current_selection(context_config, range, explicit)
   if not M.is_context_enabled('selection', context_config) then
     return nil
   end
@@ -201,7 +202,7 @@ function M.get_current_selection(context_config, range)
     local lines = vim.api.nvim_buf_get_lines(buf, start_line - 1, end_line, false)
     local text = table.concat(lines, '\n')
 
-    if not text or text == '' then
+    if not text:match('%S') then
       return nil
     end
 
@@ -210,7 +211,7 @@ function M.get_current_selection(context_config, range)
     end
 
     return {
-      text = text:match('[^%s]') and text or nil,
+      text = text,
       lines = start_line .. ', ' .. end_line,
     }
   end
@@ -220,8 +221,10 @@ function M.get_current_selection(context_config, range)
     return nil
   end
 
+  -- Automatic capture labels the text with the tracked code buffer's file, so it
+  -- must not pick up a selection made in another window.
   local buf = vim.api.nvim_get_current_buf()
-  if not util.is_buf_a_file(buf) or (state.current_code_buf and state.current_code_buf ~= buf) then
+  if not explicit and (not util.is_buf_a_file(buf) or (state.current_code_buf and state.current_code_buf ~= buf)) then
     return nil
   end
 
@@ -233,12 +236,12 @@ function M.get_current_selection(context_config, range)
   end
   local start_line, end_line = math.min(anchor[2], cursor[2]), math.max(anchor[2], cursor[2])
 
-  if not text or text == '' then
+  if not text:match('%S') then
     return nil
   end
 
   return {
-    text = text and text:match('[^%s]') and text or nil,
+    text = text,
     lines = start_line .. ', ' .. end_line,
   }
 end

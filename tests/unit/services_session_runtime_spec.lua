@@ -587,6 +587,36 @@ describe('opencode.services.session_runtime', function()
       context.restore(original_context)
     end)
 
+    it('captures the visual selection of a file opened while the panel was closed', function()
+      local context = require('opencode.context')
+      local original_context, original_buf = context.snapshot(), vim.api.nvim_get_current_buf()
+      local original_code_buf, original_code_win = state.current_code_buf, state.last_code_win_before_opencode
+      local path = vim.fn.getcwd() .. '/README.md'
+      context.clear_selections()
+      state.context.set_current_cwd(vim.fn.getcwd())
+      state.ui.set_windows(nil)
+      local previous = vim.fn.bufadd(vim.fn.getcwd() .. '/Makefile')
+      state.ui.set_code_context(vim.api.nvim_get_current_win(), previous)
+      local current = vim.fn.bufadd(path)
+      vim.fn.bufload(current)
+      vim.api.nvim_set_current_buf(current)
+      vim.cmd('normal! ggVj')
+
+      session_runtime.open({ new_session = false, focus = 'input' }):wait()
+
+      local selections = context.get_context().selections
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Esc>', true, false, true), 'nx', false)
+      vim.api.nvim_set_current_buf(original_buf)
+      vim.api.nvim_buf_delete(current, { force = true })
+      vim.api.nvim_buf_delete(previous, { force = true })
+      state.ui.set_code_context(original_code_win, original_code_buf)
+      context.restore(original_context)
+
+      assert.equals(1, #selections)
+      assert.equals(path, selections[1].file.path)
+      assert.equals('1, 2', selections[1].lines)
+    end)
+
     it('clears old attachments before loading editor context for a new session', function()
       local context = require('opencode.context')
       local calls = {}

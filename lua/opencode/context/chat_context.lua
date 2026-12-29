@@ -20,6 +20,8 @@ local cleared_selections = {}
 local cleared_selections_context = nil
 local set_file_sent_timestamps
 local next_review_id = 0
+local review_comments_intro = 'Review comments on a session diff snapshot. '
+  .. 'Locate the code by content, not by line number, and check code that changed since before acting.'
 
 ---@param comment OpencodeContextReviewComment
 ---@return OpencodeContextReviewComment
@@ -138,22 +140,35 @@ end
 
 ---@param comment OpencodeContextReviewComment
 ---@param resolution OpencodeReviewCommentResolution
-local function capture_review_comment(comment, resolution)
-  local current = resolution.status ~= 'exact'
-      and {
-        status = resolution.status,
-        lines = resolution.start_line and (resolution.start_line .. '-' .. resolution.end_line) or nil,
-        code = resolution.current_code,
-      }
-    or nil
-  return {
-    reference = M.review_comment_reference(comment.id),
-    comment = comment.comment,
-    side = comment.side,
-    lines = comment.start_line .. '-' .. comment.end_line,
-    code = comment.code,
-    current = current,
+---@param file_label string
+---@return string
+local function format_review_comment(comment, resolution, file_label)
+  local language = util.get_markdown_language(comment.file)
+  local sections = {
+    ('**%s** `%s` lines %d-%d (%s)'):format(
+      M.review_comment_reference(comment.id),
+      file_label,
+      comment.start_line,
+      comment.end_line,
+      comment.side
+    ),
+    comment.comment,
+    util.fence_code(comment.code, language),
   }
+  local first, last, current_code = resolution.start_line, resolution.end_line, resolution.current_code
+  if resolution.status == 'missing_file' then
+    sections[#sections + 1] = 'The file could not be read.'
+  elseif resolution.status == 'moved' then
+    sections[#sections + 1] = ('This code is now at lines %d-%d.'):format(first, last)
+  elseif resolution.status == 'modified' and current_code ~= '' then
+    sections[#sections + 1] = ('The file now has this instead, at lines %d-%d:'):format(first, last)
+    sections[#sections + 1] = util.fence_code(assert(current_code), language)
+  elseif resolution.status == 'modified' then
+    sections[#sections + 1] = ('This code is no longer in the file. It was before line %d.'):format(first)
+  elseif resolution.status == 'removed' then
+    sections[#sections + 1] = 'This code is no longer in the file.'
+  end
+  return table.concat(sections, '\n\n')
 end
 
 ---@param path string
@@ -797,10 +812,8 @@ function M.assemble_message(prompt, captured, previous_context, submission_conte
   local request = { text = prompt, context = {}, files = {}, agents = {} }
   local covered_paths = {}
   local connection, session_id = captured.connection, captured.session_id
-  ---@type table<string, { context_type: string, file: string, comments: table[], note: string }>
-  local by_file = {}
   ---@type string[]
-  local order = {}
+  local review_comments = {}
   local diffs_by_range = {}
   for _, comment in ipairs(captured.review_comments) do
     local reference = M.review_comment_reference(comment.id)
@@ -825,30 +838,21 @@ function M.assemble_message(prompt, captured, previous_context, submission_conte
         end
       end
       local file = captured.comment_files[comment.file]
-      local rel_path = file.label
-      local group = by_file[rel_path]
-      if not group then
-        group = {
-          context_type = 'review-comment',
-          file = rel_path,
-          comments = {},
-          note = 'Session diff snapshot: locate code by content, not line number. '
-            .. 'Prompt references map to the matching comment reference. Check changed code before acting.',
-        }
-        by_file[rel_path] = group
-        order[#order + 1] = rel_path
-      end
       local resolution = file.lines and require('opencode.review_anchor').resolve(comment, file.lines, hint)
         or { status = 'missing_file' }
-      group.comments[#group.comments + 1] = capture_review_comment(comment, resolution)
+      review_comments[#review_comments + 1] = format_review_comment(comment, resolution, file.label)
       covered_paths[file.normalized] = true
     end
   end
-  for _, file in ipairs(order) do
-    request.context[#request.context + 1] = {
-      text = vim.json.encode(by_file[file]),
-      source = { kind = 'review_comment', file_name = file },
-    }
+  -- Comments are instructions, so they belong in the prompt: OpenCode reduces
+  -- attachments to their names when it compacts a session. Appending them keeps
+  -- the mention offsets into the prompt valid.
+  if #review_comments > 0 then
+    table.insert(review_comments, 1, review_comments_intro)
+    if prompt ~= '' then
+      table.insert(review_comments, 1, prompt)
+    end
+    request.text = table.concat(review_comments, '\n\n')
   end
   for _, selection in ipairs(captured.selections) do
     if selection.path then
